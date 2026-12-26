@@ -82,17 +82,39 @@ pub struct StrumBoxApp {
 }
 
 impl StrumBoxApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, startup_file: Option<PathBuf>) -> Self {
         theme::apply_bright_theme(&cc.egui_ctx);
-        let project = Project::new();
-        let audio = AudioEngine::new(project.click_enabled, project.bpm, project.drums.clone());
+        let mut project = Project::new();
+        let mut status_notice = None;
+        let mut drum_drawer = DrumDrawerState::new();
+
+        if let Some(path) = startup_file {
+            if path.is_file() {
+                match load_project_sb(&path) {
+                    Ok(loaded) => {
+                        let count = loaded.tracks.len();
+                        let name = loaded.name.clone();
+                        project = loaded;
+                        drum_drawer.preset_label = "Saved Beat".to_string();
+                        status_notice = Some(format!("Opened \"{name}.sb\" ({count} tracks)!"));
+                    }
+                    Err(err) => {
+                        status_notice = Some(format!("Could not open song: {err}"));
+                    }
+                }
+            }
+        }
+
+        let mut audio = AudioEngine::new(project.click_enabled, project.bpm, project.drums.clone());
+        audio.load_mix(project.build_mix_snapshot());
+
         Self {
             audio,
             project,
             meter: LevelMeterState::new(),
             incoming_scratch: Vec::with_capacity(4096),
-            status_notice: None,
-            mix_dirty: true,
+            status_notice,
+            mix_dirty: false,
             show_sync_window: false,
             record_start_frame: 0,
             recording_in_progress: false,
@@ -100,7 +122,7 @@ impl StrumBoxApp {
             pending_confirm: None,
             clip_drag: None,
             show_drums_drawer: false,
-            drum_drawer: DrumDrawerState::new(),
+            drum_drawer,
             last_window_title: String::new(),
         }
     }

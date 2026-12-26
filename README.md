@@ -26,7 +26,13 @@ A bright, playful, zero-clutter **multi-track guitar recording app for Windows**
   - **`Save`** / **`Open`** stores your whole song (every guitar track, backing track, drum pattern, and mix setting) inside one portable `.sb` file in `Documents\StrumBox\`.
   - **`Export .WAV`** renders a peak-safe 16-bit 48 kHz stereo `.wav` mix ready to share.
 
-## Building & Running (Windows)
+## Installing on Windows
+
+Download the latest release from [GitHub Releases](https://github.com/paulrobin/StrumBox/releases):
+- **`StrumBox-Setup.exe`** — Standard Windows installer (adds Desktop & Start Menu shortcuts and opens `.sb` song files when double-clicked).
+- **`strumbox.exe`** — Portable standalone app (copy anywhere and double-click to run).
+
+## Building from Source (Windows)
 
 Requires the [Rust toolchain](https://rustup.rs/) (`x86_64-pc-windows-msvc`) and Visual Studio C++ Build Tools.
 
