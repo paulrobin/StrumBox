@@ -1,0 +1,14 @@
+# Rust build artifacts
+/target/
+
+# StrumBox user songs & temporary files
+*.sb
+*.sb.tmp
+*.wav
+*.mp3
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
