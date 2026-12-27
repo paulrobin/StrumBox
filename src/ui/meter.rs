@@ -52,44 +52,53 @@ impl LevelMeterState {
             .unwrap_or(false)
     }
 
-    pub fn show(&self, ui: &mut egui::Ui, has_input: bool) {
+    pub fn show(
+        &self,
+        ui: &mut egui::Ui,
+        has_input: bool,
+        card_inner_w: f32,
+        inner_height: f32,
+    ) {
         let clipping = self.is_clipping_recently();
 
         egui::Frame::new()
-            .fill(theme::CANVAS_BG)
+            .fill(theme::canvas_bg())
             .stroke(Stroke::new(
                 1.0_f32,
                 if clipping {
-                    theme::CLIP_BORDER
+                    theme::clip_border()
                 } else {
-                    theme::LIGHT_BORDER
+                    theme::light_border()
                 },
             ))
             .corner_radius(CornerRadius::same(12))
             .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
-                ui.set_min_width(240.0);
+                ui.set_width(card_inner_w);
+                ui.set_max_width(card_inner_w);
+                ui.set_height(inner_height);
                 ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Live Guitar Meter")
                                 .size(12.0)
                                 .strong()
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !has_input {
                                 ui.label(
                                     RichText::new("No input")
                                         .size(12.0)
-                                        .color(theme::TEXT_MUTED),
+                                        .color(theme::text_muted()),
                                 );
                             } else if clipping {
                                 ui.label(
                                     RichText::new("CLIP!")
                                         .size(12.0)
                                         .strong()
-                                        .color(theme::CLIP_TEXT),
+                                        .color(theme::clip_text()),
                                 );
                             } else {
                                 let db_str = if self.display_level <= 0.01 {
@@ -103,7 +112,7 @@ impl LevelMeterState {
                                         .size(12.0)
                                         .monospace()
                                         .strong()
-                                        .color(theme::TEXT_PRIMARY),
+                                        .color(theme::text_primary()),
                                 );
                             }
                         });
@@ -111,8 +120,8 @@ impl LevelMeterState {
 
                     ui.add_space(4.0);
 
-                    // 18-segment LED bar
-                    let desired = egui::vec2(ui.available_width().max(220.0), 18.0);
+                    // 18-segment LED bar sized cleanly to the card's inner width
+                    let desired = egui::vec2(card_inner_w, 20.0);
                     let (rect, _resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
                     let painter = ui.painter();
 
@@ -136,7 +145,7 @@ impl LevelMeterState {
                                 Color32::from_rgb(0x22, 0xC5, 0x5E)
                             }
                         } else {
-                            theme::LIGHT_BORDER
+                            theme::light_border()
                         };
                         painter.rect_filled(seg_rect, CornerRadius::same(3), fill);
                     }
@@ -145,31 +154,31 @@ impl LevelMeterState {
 
                     if clipping {
                         egui::Frame::new()
-                            .fill(theme::CLIP_BG)
-                            .stroke(Stroke::new(1.0_f32, theme::CLIP_BORDER))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .fill(theme::clip_bg())
+                            .stroke(Stroke::new(1.0_f32, theme::clip_border()))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(6, 2))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(
                                         "Too loud! Turn down the knob on your Focusrite",
                                     )
-                                    .size(12.0)
+                                    .size(11.5)
                                     .strong()
-                                    .color(theme::CLIP_TEXT),
+                                    .color(theme::clip_text()),
                                 );
                             });
                     } else if self.display_level > 0.08 {
                         ui.label(
                             RichText::new("Signal looks great — strum away!")
-                                .size(12.0)
+                                .size(11.5)
                                 .color(Color32::from_rgb(0x04, 0x78, 0x57)),
                         );
                     } else {
                         ui.label(
                             RichText::new("Strum your guitar to check the level")
-                                .size(12.0)
-                                .color(theme::TEXT_MUTED),
+                                .size(11.5)
+                                .color(theme::text_muted()),
                         );
                     }
                 });

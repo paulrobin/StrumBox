@@ -99,7 +99,7 @@ impl TunerUiState {
                     ui.label(
                         RichText::new("Standard Tuning  •  Click any string to hear its note")
                             .size(11.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                     ui.add_space(6.0);
 
@@ -121,12 +121,12 @@ impl TunerUiState {
                             } else if is_nearest {
                                 theme::SKY_BLUE
                             } else {
-                                theme::SUBTLE_BG
+                                theme::subtle_bg()
                             };
                             let fg = if in_tune_this || is_nearest {
                                 Color32::WHITE
                             } else {
-                                theme::TEXT_PRIMARY
+                                theme::text_primary()
                             };
 
                             let btn = egui::Button::new(
@@ -160,12 +160,12 @@ impl TunerUiState {
                             RichText::new("No guitar input connected")
                                 .size(15.0)
                                 .strong()
-                                .color(theme::CLIP_TEXT),
+                                .color(theme::clip_text()),
                         );
                     } else if input_muted {
                         egui::Frame::new()
-                            .fill(theme::CLIP_BG)
-                            .stroke(Stroke::new(1.0_f32, theme::CLIP_BORDER))
+                            .fill(theme::clip_bg())
+                            .stroke(Stroke::new(1.0_f32, theme::clip_border()))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(egui::Margin::symmetric(12, 8))
                             .show(ui, |ui| {
@@ -173,7 +173,7 @@ impl TunerUiState {
                                     RichText::new("Guitar Input is Muted — unmute it to tune!")
                                         .size(13.0)
                                         .strong()
-                                        .color(theme::CLIP_TEXT),
+                                        .color(theme::clip_text()),
                                 );
                             });
                     } else if let Some(r) = &active_reading {
@@ -197,26 +197,44 @@ impl TunerUiState {
                             RichText::new(format!("{:.1} Hz", r.freq_hz))
                                 .size(13.0)
                                 .monospace()
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                         ui.add_space(6.0);
 
                         let (pill_bg, pill_fg, hint) = if in_tune {
                             (
-                                Color32::from_rgb(0xD1, 0xFA, 0xE5),
-                                Color32::from_rgb(0x04, 0x78, 0x57),
+                                theme::adaptive(
+                                    Color32::from_rgb(0xD1, 0xFA, 0xE5),
+                                    Color32::from_rgb(0x06, 0x4E, 0x3B),
+                                ),
+                                theme::adaptive(
+                                    Color32::from_rgb(0x04, 0x78, 0x57),
+                                    Color32::from_rgb(0x6E, 0xE7, 0xB7),
+                                ),
                                 "IN TUNE! Awesome!".to_string(),
                             )
                         } else if cents < 0.0 {
                             (
-                                Color32::from_rgb(0xE0, 0xF2, 0xFE),
-                                Color32::from_rgb(0x03, 0x69, 0xA1),
+                                theme::adaptive(
+                                    Color32::from_rgb(0xE0, 0xF2, 0xFE),
+                                    Color32::from_rgb(0x0C, 0x4A, 0x6E),
+                                ),
+                                theme::adaptive(
+                                    Color32::from_rgb(0x03, 0x69, 0xA1),
+                                    Color32::from_rgb(0x7D, 0xD3, 0xFC),
+                                ),
                                 format!("Too low — Tune UP ↑  ({:.0} cents)", cents),
                             )
                         } else {
                             (
-                                Color32::from_rgb(0xFE, 0xF3, 0xC7),
-                                Color32::from_rgb(0xB4, 0x53, 0x09),
+                                theme::adaptive(
+                                    Color32::from_rgb(0xFE, 0xF3, 0xC7),
+                                    Color32::from_rgb(0x45, 0x1A, 0x03),
+                                ),
+                                theme::adaptive(
+                                    Color32::from_rgb(0xB4, 0x53, 0x09),
+                                    Color32::from_rgb(0xFD, 0xE6, 0x8A),
+                                ),
                                 format!("Too high — Tune DOWN ↓  (+{:.0} cents)", cents),
                             )
                         };
@@ -238,12 +256,12 @@ impl TunerUiState {
                             RichText::new("—")
                                 .size(52.0)
                                 .strong()
-                                .color(theme::BORDER_COLOR),
+                                .color(theme::border_color()),
                         );
                         ui.label(
                             RichText::new("Pluck one guitar string at a time...")
                                 .size(13.0)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                     }
 
@@ -259,7 +277,7 @@ impl TunerUiState {
                         Pos2::new(gauge_rect.left(), gauge_rect.top() + 8.0),
                         Pos2::new(gauge_rect.right(), gauge_rect.bottom() - 8.0),
                     );
-                    p.rect_filled(bar_rect, CornerRadius::same(8), theme::SUBTLE_BG);
+                    p.rect_filled(bar_rect, CornerRadius::same(8), theme::subtle_bg());
 
                     // Green "in tune" center target zone (-5..+5 cents = 10% width)
                     let sweet_w = bar_rect.width() * 0.12;
@@ -284,7 +302,7 @@ impl TunerUiState {
                     p.rect_stroke(
                         bar_rect,
                         CornerRadius::same(8),
-                        Stroke::new(1.0_f32, theme::BORDER_COLOR),
+                        Stroke::new(1.0_f32, theme::border_color()),
                         StrokeKind::Inside,
                     );
 
@@ -294,14 +312,14 @@ impl TunerUiState {
                         egui::Align2::LEFT_CENTER,
                         "♭ Flat",
                         FontId::proportional(11.0),
-                        theme::TEXT_MUTED,
+                        theme::text_muted(),
                     );
                     p.text(
                         Pos2::new(bar_rect.right() - 8.0, bar_rect.center().y),
                         egui::Align2::RIGHT_CENTER,
                         "Sharp ♯",
                         FontId::proportional(11.0),
-                        theme::TEXT_MUTED,
+                        theme::text_muted(),
                     );
 
                     // Live Needle Indicator

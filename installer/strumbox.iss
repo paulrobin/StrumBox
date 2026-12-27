@@ -2,7 +2,7 @@
 ; Builds StrumBox-Setup.exe with Desktop/Start Menu shortcuts and .sb file association.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.3.0"
 #endif
 
 [Setup]
@@ -53,4 +53,4 @@ Root: HKA; Subkey: "Software\Classes\StrumBoxSong\DefaultIcon"; ValueType: strin
 Root: HKA; Subkey: "Software\Classes\StrumBoxSong\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\strumbox.exe"" ""%1"""; Tasks: associate_sb
 
 [Run]
-Filename: "{app}\strumbox.exe"; Description: "Launch StrumBox"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\strumbox.exe"; Description: "Launch StrumBox"; Flags: nowait postinstall

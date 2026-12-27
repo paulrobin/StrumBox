@@ -90,7 +90,7 @@ impl DrumDrawerState {
         }
 
         egui::Frame::new()
-            .fill(theme::CARD_BG)
+            .fill(theme::card_bg())
             .stroke(Stroke::new(1.5_f32, Color32::from_rgb(0xC4, 0xB5, 0xFD)))
             .corner_radius(CornerRadius::same(16))
             .inner_margin(egui::Margin::symmetric(14, 10))
@@ -116,13 +116,13 @@ impl DrumDrawerState {
                             .color(if drums.enabled {
                                 Color32::WHITE
                             } else {
-                                theme::TEXT_SECONDARY
+                                theme::text_secondary()
                             }),
                     )
                     .fill(if drums.enabled {
                         theme::PLAY_GREEN
                     } else {
-                        theme::SUBTLE_BG
+                        theme::subtle_bg()
                     })
                     .corner_radius(CornerRadius::same(9))
                     .min_size(egui::vec2(46.0, 28.0));
@@ -218,7 +218,7 @@ impl DrumDrawerState {
 
                     // Kit Flavor pills: Rock | 808 | Warm
                     egui::Frame::new()
-                        .fill(theme::SUBTLE_BG)
+                        .fill(theme::subtle_bg())
                         .corner_radius(CornerRadius::same(9))
                         .inner_margin(egui::Margin::symmetric(3, 2))
                         .show(ui, |ui| {
@@ -233,7 +233,7 @@ impl DrumDrawerState {
                                             .color(if active {
                                                 Color32::WHITE
                                             } else {
-                                                theme::TEXT_SECONDARY
+                                                theme::text_secondary()
                                             }),
                                     )
                                     .fill(if active {
@@ -255,7 +255,7 @@ impl DrumDrawerState {
 
                     // 1 Bar / 2 Bars length toggle
                     egui::Frame::new()
-                        .fill(theme::SUBTLE_BG)
+                        .fill(theme::subtle_bg())
                         .corner_radius(CornerRadius::same(9))
                         .inner_margin(egui::Margin::symmetric(3, 2))
                         .show(ui, |ui| {
@@ -271,7 +271,7 @@ impl DrumDrawerState {
                                             .color(if active {
                                                 Color32::WHITE
                                             } else {
-                                                theme::TEXT_SECONDARY
+                                                theme::text_secondary()
                                             }),
                                     )
                                     .fill(if active {
@@ -310,20 +310,20 @@ impl DrumDrawerState {
                                     .color(if viewing {
                                         Color32::from_rgb(0x5B, 0x21, 0xB6)
                                     } else {
-                                        theme::TEXT_MUTED
+                                        theme::text_muted()
                                     }),
                             )
                             .fill(if viewing {
                                 Color32::from_rgb(0xED, 0xE9, 0xFE)
                             } else {
-                                theme::CARD_BG
+                                theme::card_bg()
                             })
                             .stroke(Stroke::new(
                                 1.0_f32,
                                 if viewing {
                                     Color32::from_rgb(0x8B, 0x5C, 0xF6)
                                 } else {
-                                    theme::BORDER_COLOR
+                                    theme::border_color()
                                 },
                             ))
                             .corner_radius(CornerRadius::same(8))
@@ -340,7 +340,7 @@ impl DrumDrawerState {
                         RichText::new("Vol")
                             .size(11.5)
                             .strong()
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                     ui.spacing_mut().slider_width = 74.0;
                     ui.add(egui::Slider::new(&mut drums.volume, 0.0..=1.2).show_value(false))
@@ -358,9 +358,9 @@ impl DrumDrawerState {
                             RichText::new("Hide")
                                 .size(11.5)
                                 .strong()
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         )
-                        .fill(theme::SUBTLE_BG)
+                        .fill(theme::subtle_bg())
                         .corner_radius(CornerRadius::same(8))
                         .min_size(egui::vec2(44.0, 26.0));
                         if ui.add(hide_btn).clicked() {
@@ -431,7 +431,7 @@ impl DrumDrawerState {
                     egui::Align2::LEFT_CENTER,
                     "Tap Pads (Keys 1-6)",
                     FontId::proportional(11.0),
-                    theme::TEXT_MUTED,
+                    theme::text_muted(),
                 );
 
                 let grid_left = hdr_rect.left() + tap_col_w + 10.0;
@@ -454,9 +454,9 @@ impl DrumDrawerState {
                     let col = if is_now {
                         Color32::WHITE
                     } else if local % 4 == 0 {
-                        theme::TEXT_PRIMARY
+                        theme::text_primary()
                     } else {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     };
                     hdr_painter.text(
                         cell.center(),
@@ -510,7 +510,7 @@ impl DrumDrawerState {
                     let tap_text_col = if flashing || tap_resp.is_pointer_button_down_on() {
                         Color32::WHITE
                     } else {
-                        theme::TEXT_PRIMARY
+                        theme::text_primary()
                     };
 
                     painter.rect_filled(tap_rect, CornerRadius::same(8), tap_fill);
@@ -618,13 +618,19 @@ impl DrumDrawerState {
                                 accent
                             }
                         } else if is_now {
-                            Color32::from_rgb(0xFE, 0xF3, 0xC7)
+                            theme::adaptive(
+                                Color32::from_rgb(0xFE, 0xF3, 0xC7),
+                                Color32::from_rgb(0x45, 0x32, 0x0A),
+                            )
                         } else if pad_resp.hovered() {
-                            soft
+                            theme::track_soft_bg(accent, soft)
                         } else if beat_even {
-                            Color32::from_rgb(0xF8, 0xFA, 0xFC)
+                            theme::adaptive(
+                                Color32::from_rgb(0xF8, 0xFA, 0xFC),
+                                Color32::from_rgb(0x16, 0x20, 0x33),
+                            )
                         } else {
-                            Color32::from_rgb(0xF1, 0xF5, 0xF9)
+                            theme::subtle_bg()
                         };
 
                         let stroke = if is_now {
@@ -632,7 +638,7 @@ impl DrumDrawerState {
                         } else if now_on {
                             Stroke::new(1.0_f32, accent)
                         } else {
-                            Stroke::new(1.0_f32, theme::LIGHT_BORDER)
+                            Stroke::new(1.0_f32, theme::light_border())
                         };
 
                         painter.rect_filled(pad_rect, CornerRadius::same(6), fill);
@@ -648,7 +654,7 @@ impl DrumDrawerState {
                                 pad_rect.center(),
                                 if is_now { 4.2 } else { 3.2 },
                                 if is_now {
-                                    theme::TEXT_PRIMARY
+                                    theme::text_primary()
                                 } else {
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 215)
                                 },

@@ -4,6 +4,7 @@ mod audio;
 mod project;
 mod storage;
 mod ui;
+mod updater;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,6 +21,8 @@ fn load_window_icon() -> Arc<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    updater::cleanup_old_executable();
+
     // Support opening `.sb` song files directly by double-clicking them in Windows Explorer.
     let startup_file = std::env::args_os().nth(1).map(PathBuf::from);
 

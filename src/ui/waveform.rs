@@ -101,7 +101,16 @@ pub fn show_timeline_ruler(
     let (rect, response) = ui.allocate_exact_size(desired, sense);
     let painter = ui.painter_at(rect);
 
-    painter.rect_filled(rect, CornerRadius::ZERO, theme::SUBTLE_BG);
+    painter.rect_filled(
+        rect,
+        CornerRadius {
+            nw: 0,
+            ne: 15,
+            sw: 0,
+            se: 0,
+        },
+        theme::subtle_bg(),
+    );
 
     // Highlight A-B Loop section band on the top ruler when Loop is ON
     if let Some((ls, le)) = loop_range {
@@ -151,7 +160,7 @@ pub fn show_timeline_ruler(
         if bar > 0 && (bar_width >= 16.0 || bar % label_step == 0) {
             painter.line_segment(
                 [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-                Stroke::new(1.0_f32, theme::BORDER_COLOR),
+                Stroke::new(1.0_f32, theme::border_color()),
             );
         }
         if bar % label_step == 0 {
@@ -160,7 +169,7 @@ pub fn show_timeline_ruler(
                 egui::Align2::LEFT_CENTER,
                 format!("Bar {}", bar + 1),
                 FontId::proportional(12.0),
-                theme::TEXT_SECONDARY,
+                theme::text_secondary(),
             );
         }
     }
@@ -171,7 +180,7 @@ pub fn show_timeline_ruler(
             Pos2::new(rect.left(), rect.bottom()),
             Pos2::new(rect.right(), rect.bottom()),
         ],
-        Stroke::new(1.0_f32, theme::BORDER_COLOR),
+        Stroke::new(1.0_f32, theme::border_color()),
     );
 
     // Optional bright sky-blue snap guide tick while dragging/cropping a clip
@@ -223,6 +232,7 @@ pub fn show_track_lane(
     is_active: bool,
     is_audible: bool,
     allow_edit: bool,
+    is_last_track: bool,
     active_drag_kind: Option<ClipDragKind>,
     snap_guide_frame: Option<usize>,
     loop_range: Option<(usize, usize)>,
@@ -234,13 +244,23 @@ pub fn show_track_lane(
     let mut select_track = false;
     let mut drag_started = None;
 
-    // Lane background (warm highlight on the selected recording lane)
+    // Lane background (subtle highlight on the selected recording lane)
     let lane_bg = if is_active && !track.is_backing {
-        Color32::from_rgb(0xFF, 0xFD, 0xF4)
+        theme::active_lane_bg()
     } else {
-        theme::CARD_BG
+        theme::card_bg()
     };
-    painter.rect_filled(rect, CornerRadius::ZERO, lane_bg);
+    let lane_radius = if is_last_track {
+        CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 0,
+            se: 15,
+        }
+    } else {
+        CornerRadius::ZERO
+    };
+    painter.rect_filled(rect, lane_radius, lane_bg);
 
     // Subtle emerald wash across the active A-B loop region
     if let Some((ls, le)) = loop_range {
@@ -269,19 +289,27 @@ pub fn show_track_lane(
 
     for bar in 0..scale.needed_bars {
         let x = rect.left() + bar as f32 * bar_width;
+        let beat_line_col = theme::adaptive(
+            Color32::from_rgba_unmultiplied(0xCB, 0xD5, 0xE1, 95),
+            Color32::from_rgba_unmultiplied(0x47, 0x55, 0x69, 80),
+        );
+        let bar_line_col = theme::adaptive(
+            Color32::from_rgba_unmultiplied(0x94, 0xA3, 0xB8, 125),
+            Color32::from_rgba_unmultiplied(0x64, 0x74, 0x8B, 130),
+        );
         if bar_width >= 44.0 {
             for beat in 1..4 {
                 let bx = x + (beat as f32 / 4.0) * bar_width;
                 painter.line_segment(
                     [Pos2::new(bx, rect.top()), Pos2::new(bx, rect.bottom())],
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xCB, 0xD5, 0xE1, 95)),
+                    Stroke::new(1.0_f32, beat_line_col),
                 );
             }
         }
         if bar > 0 && bar % bar_step == 0 {
             painter.line_segment(
                 [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x94, 0xA3, 0xB8, 125)),
+                Stroke::new(1.0_f32, bar_line_col),
             );
         }
     }
@@ -291,19 +319,19 @@ pub fn show_track_lane(
 
     if vis_peaks.is_empty() {
         let bg = if is_active {
-            Color32::from_rgba_unmultiplied(
-                track.color.soft.r(),
-                track.color.soft.g(),
-                track.color.soft.b(),
-                170,
-            )
+            let soft = theme::track_soft_bg(track.color.accent, track.color.soft);
+            if theme::is_dark_mode() {
+                soft
+            } else {
+                Color32::from_rgba_unmultiplied(soft.r(), soft.g(), soft.b(), 170)
+            }
         } else {
-            theme::SUBTLE_BG
+            theme::subtle_bg()
         };
         let border_col = if is_active {
             track.color.accent
         } else {
-            theme::BORDER_COLOR
+            theme::border_color()
         };
         painter.rect_filled(inner_rect, CornerRadius::same(10), bg);
         painter.rect_stroke(
@@ -326,9 +354,9 @@ pub fn show_track_lane(
             msg,
             FontId::proportional(13.0),
             if is_active {
-                track.color.text
+                theme::adaptive(track.color.text, theme::text_primary())
             } else {
-                theme::TEXT_MUTED
+                theme::text_muted()
             },
         );
         if !track.is_backing && lane_response.clicked() {
@@ -439,16 +467,16 @@ pub fn show_track_lane(
         }
 
         let fill = if !is_audible && !is_recording_this {
-            Color32::from_rgb(0xE2, 0xE8, 0xF0)
+            theme::subtle_bg()
         } else {
-            track.color.soft
+            theme::track_soft_bg(track.color.accent, track.color.soft)
         };
         let border = if is_recording_this {
             theme::RECORD_RED
         } else if active_drag_kind.is_some() {
             theme::SKY_BLUE
         } else if !is_audible {
-            theme::BORDER_COLOR
+            theme::border_color()
         } else if body_hover || left_hover || right_hover {
             track.color.accent
         } else {
@@ -648,7 +676,7 @@ pub fn show_track_lane(
     let ph_color = if is_recording_this {
         theme::RECORD_RED
     } else {
-        theme::TEXT_PRIMARY
+        theme::text_primary()
     };
     painter.line_segment(
         [Pos2::new(ph_x, rect.top()), Pos2::new(ph_x, rect.bottom())],

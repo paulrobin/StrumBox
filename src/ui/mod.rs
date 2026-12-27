@@ -20,6 +20,7 @@ use crate::storage::{
     default_songs_dir, export_mix_wav, load_project_sb, save_snapshot_sb, ExportSummary,
     SaveSnapshot,
 };
+use crate::updater::{self, UpdateInfo};
 
 use drums::DrumDrawerState;
 use meter::LevelMeterState;
@@ -85,13 +86,21 @@ pub struct StrumBoxApp {
     tuner: TunerUiState,
     /// Horizontal timeline zoom multiplier (`1.0` = fit all, up to `8.0` zoomed in).
     timeline_zoom: f32,
+    /// True when Dark Mode studio theme is active.
+    dark_mode: bool,
+    /// Non-blocking boot-up check for a newer GitHub Release.
+    update_check_rx: Option<Receiver<Option<UpdateInfo>>>,
+    /// Newer release ready to install via the in-app Upgrade button.
+    available_update: Option<UpdateInfo>,
+    /// Active background download + in-place upgrade receiver.
+    upgrade_rx: Option<Receiver<Result<(), String>>>,
     /// Last viewport window title sent to Windows so we only send updates when it changes.
     last_window_title: String,
 }
 
 impl StrumBoxApp {
     pub fn new(cc: &eframe::CreationContext<'_>, startup_file: Option<PathBuf>) -> Self {
-        theme::apply_bright_theme(&cc.egui_ctx);
+        theme::apply_theme(&cc.egui_ctx, true);
         let mut project = Project::new();
         let mut status_notice = None;
         let mut drum_drawer = DrumDrawerState::new();
@@ -136,6 +145,10 @@ impl StrumBoxApp {
             drum_drawer,
             tuner: TunerUiState::new(),
             timeline_zoom: 1.0,
+            dark_mode: true,
+            update_check_rx: Some(updater::spawn_update_check()),
+            available_update: None,
+            upgrade_rx: None,
             last_window_title: String::new(),
         }
     }
@@ -258,7 +271,7 @@ impl StrumBoxApp {
         let pointer_x =
             ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()).map(|p| p.x));
         let shift_held = ctx.input(|i| i.modifiers.shift);
-        let do_snap = self.project.snap_to_beat && !shift_held;
+        let do_snap = self.project.snap_to_beat ^ shift_held;
         let bpm = self.project.bpm;
 
         if drag.track_idx < self.project.tracks.len()
@@ -845,6 +858,38 @@ impl StrumBoxApp {
         }
     }
 
+    fn poll_updater(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = self.update_check_rx.take() {
+            match rx.try_recv() {
+                Ok(info) => {
+                    self.available_update = info;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.update_check_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+
+        if let Some(rx) = self.upgrade_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.stop_all();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Ok(Err(err)) => {
+                    self.status_notice = Some(format!("Upgrade failed: {err}"));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.upgrade_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.status_notice = Some("Upgrade stopped unexpectedly.".into());
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------------
     // UI Sections
     // ------------------------------------------------------------------
@@ -856,92 +901,213 @@ impl StrumBoxApp {
         let output_muted = self.audio.is_output_muted();
 
         egui::Frame::new()
-            .fill(theme::CARD_BG)
-            .stroke(Stroke::new(1.0_f32, theme::LIGHT_BORDER))
+            .fill(theme::card_bg())
+            .stroke(Stroke::new(1.0_f32, theme::light_border()))
             .inner_margin(egui::Margin::symmetric(18, 10))
             .show(ui, |ui| {
-                // Row 1: Brand + Tuner + Song Actions (New, Open, Save, + Backing Track, Export .WAV)
+                // Row 1: Brand + File Actions (New, Open, Save, Export .WAV) on left, Tuner on right
                 ui.horizontal_wrapped(|ui| {
                     let (badge_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+                        ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
                     ui.painter().rect_filled(
                         badge_rect,
-                        CornerRadius::same(11),
+                        CornerRadius::same(13),
                         Color32::from_rgb(0xFF, 0x6B, 0x6B),
                     );
                     ui.painter().text(
                         badge_rect.center(),
                         egui::Align2::CENTER_CENTER,
                         "S",
-                        egui::FontId::proportional(21.0),
+                        egui::FontId::proportional(25.0),
                         Color32::WHITE,
                     );
 
                     ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("StrumBox")
                                     .size(19.0)
                                     .strong()
-                                    .color(theme::TEXT_PRIMARY),
+                                    .color(theme::text_primary()),
                             );
                             let song_badge = if self.project.dirty {
-                                format!("•  {}.sb *", self.project.name)
+                                format!(
+                                    "•  {}.sb *  •  v{}",
+                                    self.project.name,
+                                    updater::CURRENT_VERSION
+                                )
                             } else if self.project.current_file.is_some() {
-                                format!("•  {}.sb", self.project.name)
+                                format!(
+                                    "•  {}.sb  •  v{}",
+                                    self.project.name,
+                                    updater::CURRENT_VERSION
+                                )
                             } else {
-                                format!("•  {}", self.project.name)
+                                format!(
+                                    "•  {}  •  v{}",
+                                    self.project.name,
+                                    updater::CURRENT_VERSION
+                                )
                             };
                             ui.label(
                                 RichText::new(song_badge)
                                     .size(13.0)
                                     .strong()
-                                    .color(theme::TEXT_SECONDARY),
+                                    .color(theme::text_secondary()),
                             );
                         });
-                        ui.label(
-                            RichText::new("Simple Multi-Track Guitar Studio  •  Windows WASAPI")
-                                .size(11.5)
-                                .color(theme::TEXT_MUTED),
-                        );
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+
+                            let new_btn = egui::Button::new(
+                                RichText::new("New")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(theme::text_primary()),
+                            )
+                            .fill(theme::subtle_bg())
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(egui::vec2(46.0, 22.0));
+                            if ui
+                                .add_enabled(!busy, new_btn)
+                                .on_hover_text("Start a fresh blank song")
+                                .clicked()
+                            {
+                                self.request_new_song();
+                            }
+
+                            let open_btn = egui::Button::new(
+                                RichText::new("Open")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(theme::text_primary()),
+                            )
+                            .fill(theme::subtle_bg())
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(egui::vec2(50.0, 22.0));
+                            if ui
+                                .add_enabled(!busy, open_btn)
+                                .on_hover_text("Open a saved .sb song (Ctrl+O)")
+                                .clicked()
+                            {
+                                self.request_open_song();
+                            }
+
+                            let save_label = if self.project.dirty { "Save *" } else { "Save" };
+                            let save_btn = egui::Button::new(
+                                RichText::new(save_label)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(theme::text_primary()),
+                            )
+                            .fill(theme::subtle_bg())
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(egui::vec2(54.0, 22.0));
+                            if ui
+                                .add_enabled(!busy, save_btn)
+                                .on_hover_text(
+                                    "Save StrumBox song (.sb) — Ctrl+S (Shift+Ctrl+S for Save As)",
+                                )
+                                .clicked()
+                            {
+                                self.save_song(false, None);
+                            }
+
+                            let export_btn = egui::Button::new(
+                                RichText::new("Export .WAV")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(0x25, 0x63, 0xEB))
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(egui::vec2(86.0, 22.0));
+                            if ui
+                                .add_enabled(!busy, export_btn)
+                                .on_hover_text(
+                                    "Mix all audible tracks into a playable stereo .WAV song",
+                                )
+                                .clicked()
+                            {
+                                self.export_song_dialog();
+                            }
+                        });
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let export_btn = egui::Button::new(
-                            RichText::new("Export .WAV")
-                                .size(12.5)
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(Color32::from_rgb(0x25, 0x63, 0xEB))
-                        .corner_radius(CornerRadius::same(10))
-                        .min_size(egui::vec2(96.0, 30.0));
-                        if ui
-                            .add_enabled(!busy, export_btn)
-                            .on_hover_text("Mix all audible tracks into a playable stereo .WAV song")
-                            .clicked()
-                        {
-                            self.export_song_dialog();
+                        // Dark / Light Mode Toggle button with crisp vector moon/sun icon
+                        let dark = self.dark_mode;
+                        let (dm_rect, dm_resp) =
+                            ui.allocate_exact_size(egui::vec2(76.0, 30.0), egui::Sense::click());
+                        let dm_fill = if dark {
+                            if dm_resp.hovered() {
+                                Color32::from_rgb(0x33, 0x41, 0x55)
+                            } else {
+                                Color32::from_rgb(0x1E, 0x29, 0x3B)
+                            }
+                        } else if dm_resp.hovered() {
+                            Color32::from_rgb(0xE2, 0xE8, 0xF0)
+                        } else {
+                            theme::subtle_bg()
+                        };
+                        let dm_fg = if dark {
+                            Color32::from_rgb(0xFD, 0xE0, 0x47)
+                        } else {
+                            theme::text_primary()
+                        };
+                        ui.painter().rect_filled(dm_rect, CornerRadius::same(10), dm_fill);
+                        ui.painter().rect_stroke(
+                            dm_rect,
+                            CornerRadius::same(10),
+                            Stroke::new(1.0_f32, theme::border_color()),
+                            StrokeKind::Inside,
+                        );
+                        let icon_c = egui::pos2(dm_rect.left() + 18.0, dm_rect.center().y);
+                        if dark {
+                            // Sun icon (switch to Light Mode)
+                            ui.painter().circle_filled(icon_c, 4.2, dm_fg);
+                            for i in 0..8 {
+                                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                                let p1 = egui::pos2(
+                                    icon_c.x + 6.0 * a.cos(),
+                                    icon_c.y + 6.0 * a.sin(),
+                                );
+                                let p2 = egui::pos2(
+                                    icon_c.x + 8.0 * a.cos(),
+                                    icon_c.y + 8.0 * a.sin(),
+                                );
+                                ui.painter()
+                                    .line_segment([p1, p2], Stroke::new(1.4_f32, dm_fg));
+                            }
+                        } else {
+                            // Crescent moon icon (switch to Dark Mode)
+                            ui.painter().circle_filled(icon_c, 6.0, dm_fg);
+                            ui.painter().circle_filled(
+                                egui::pos2(icon_c.x + 3.0, icon_c.y - 2.0),
+                                5.0,
+                                dm_fill,
+                            );
                         }
-
-                        let backing_btn = egui::Button::new(
-                            RichText::new("+ Backing Track")
-                                .size(12.5)
-                                .strong()
-                                .color(Color32::from_rgb(0x04, 0x78, 0x57)),
-                        )
-                        .fill(Color32::from_rgb(0xEC, 0xFD, 0xF5))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x6E, 0xE7, 0xB7)))
-                        .corner_radius(CornerRadius::same(10))
-                        .min_size(egui::vec2(116.0, 30.0));
-                        if ui
-                            .add_enabled(!busy, backing_btn)
-                            .on_hover_text(
-                                "Import an .MP3 or .WAV drum beat / song to play along with",
-                            )
+                        ui.painter().text(
+                            egui::pos2(dm_rect.left() + 31.0, dm_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            if dark { "Light" } else { "Dark" },
+                            egui::FontId::proportional(12.5),
+                            theme::text_primary(),
+                        );
+                        if dm_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(if dark {
+                                "Switch to Light Mode"
+                            } else {
+                                "Switch to Dark Mode"
+                            })
                             .clicked()
                         {
-                            self.open_backing_track_dialog();
+                            self.dark_mode = !self.dark_mode;
+                            theme::apply_theme(ui.ctx(), self.dark_mode);
                         }
 
                         // Built-In Guitar Tuner button!
@@ -952,15 +1118,27 @@ impl StrumBoxApp {
                                 .color(if self.tuner.open {
                                     Color32::WHITE
                                 } else {
-                                    Color32::from_rgb(0x0F, 0x76, 0x6E)
+                                    theme::adaptive(
+                                        Color32::from_rgb(0x0F, 0x76, 0x6E),
+                                        Color32::from_rgb(0x5E, 0xEA, 0xD4),
+                                    )
                                 }),
                         )
                         .fill(if self.tuner.open {
                             Color32::from_rgb(0x0D, 0x94, 0x88)
                         } else {
-                            Color32::from_rgb(0xCC, 0xFB, 0xF1)
+                            theme::adaptive(
+                                Color32::from_rgb(0xCC, 0xFB, 0xF1),
+                                Color32::from_rgb(0x13, 0x4E, 0x4A),
+                            )
                         })
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x5E, 0xEA, 0xD4)))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            theme::adaptive(
+                                Color32::from_rgb(0x5E, 0xEA, 0xD4),
+                                Color32::from_rgb(0x0F, 0x76, 0x6E),
+                            ),
+                        ))
                         .corner_radius(CornerRadius::same(10))
                         .min_size(egui::vec2(72.0, 30.0));
                         if ui
@@ -974,58 +1152,43 @@ impl StrumBoxApp {
                             }
                         }
 
-                        let save_label = if self.project.dirty { "Save *" } else { "Save" };
-                        let save_btn = egui::Button::new(
-                            RichText::new(save_label)
-                                .size(12.5)
-                                .strong()
-                                .color(theme::TEXT_PRIMARY),
-                        )
-                        .fill(theme::SUBTLE_BG)
-                        .corner_radius(CornerRadius::same(10))
-                        .min_size(egui::vec2(60.0, 30.0));
-                        if ui
-                            .add_enabled(!busy, save_btn)
-                            .on_hover_text(
-                                "Save StrumBox song (.sb) — Ctrl+S (Shift+Ctrl+S for Save As)",
+                        // In-App Upgrade Button (shown automatically when a newer release exists)
+                        if let Some(update_info) = self.available_update.clone() {
+                            let upgrading = self.upgrade_rx.is_some();
+                            let up_label = if upgrading {
+                                "Upgrading...".to_string()
+                            } else {
+                                format!("Upgrade v{}", update_info.version)
+                            };
+                            let up_btn = egui::Button::new(
+                                RichText::new(up_label)
+                                    .size(12.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
                             )
-                            .clicked()
-                        {
-                            self.save_song(false, None);
-                        }
-
-                        let open_btn = egui::Button::new(
-                            RichText::new("Open")
-                                .size(12.5)
-                                .strong()
-                                .color(theme::TEXT_PRIMARY),
-                        )
-                        .fill(theme::SUBTLE_BG)
-                        .corner_radius(CornerRadius::same(10))
-                        .min_size(egui::vec2(56.0, 30.0));
-                        if ui
-                            .add_enabled(!busy, open_btn)
-                            .on_hover_text("Open a saved .sb song (Ctrl+O)")
-                            .clicked()
-                        {
-                            self.request_open_song();
-                        }
-
-                        let new_btn = egui::Button::new(
-                            RichText::new("New")
-                                .size(12.5)
-                                .strong()
-                                .color(theme::TEXT_PRIMARY),
-                        )
-                        .fill(theme::SUBTLE_BG)
-                        .corner_radius(CornerRadius::same(10))
-                        .min_size(egui::vec2(50.0, 30.0));
-                        if ui
-                            .add_enabled(!busy, new_btn)
-                            .on_hover_text("Start a fresh blank song")
-                            .clicked()
-                        {
-                            self.request_new_song();
+                            .fill(if upgrading {
+                                theme::AMBER
+                            } else {
+                                theme::PLAY_GREEN
+                            })
+                            .corner_radius(CornerRadius::same(10))
+                            .min_size(egui::vec2(108.0, 30.0));
+                            if ui
+                                .add_enabled(!busy && !upgrading, up_btn)
+                                .on_hover_text(format!(
+                                    "Download and install StrumBox v{} automatically",
+                                    update_info.version
+                                ))
+                                .clicked()
+                            {
+                                self.stop_all();
+                                self.status_notice = Some(format!(
+                                    "Downloading & installing StrumBox v{}...",
+                                    update_info.version
+                                ));
+                                self.upgrade_rx =
+                                    Some(updater::spawn_perform_upgrade(update_info));
+                            }
                         }
                     });
                 });
@@ -1038,29 +1201,36 @@ impl StrumBoxApp {
                 let sel_in = self.audio.selected_input_index();
                 let sel_out = self.audio.selected_output_index();
                 let mode = self.audio.channel_mode();
+                const GEAR_CARD_INNER_HEIGHT: f32 = 86.0;
+                let row_right = ui.max_rect().right();
 
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().interact_size.y = 24.0;
+                    ui.spacing_mut().item_spacing.y = 5.0;
+
                     // Guitar Input Card
                     egui::Frame::new()
-                        .fill(theme::CANVAS_BG)
+                        .fill(theme::canvas_bg())
                         .stroke(Stroke::new(
                             1.0_f32,
                             if input_muted {
-                                theme::CLIP_BORDER
+                                theme::clip_border()
                             } else {
-                                theme::LIGHT_BORDER
+                                theme::light_border()
                             },
                         ))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
+                            ui.set_height(GEAR_CARD_INNER_HEIGHT);
                             ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0;
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new("Guitar Input")
                                             .size(12.0)
                                             .strong()
-                                            .color(theme::TEXT_MUTED),
+                                            .color(theme::text_muted()),
                                     );
                                     if let Some(idx) = sel_in {
                                         if in_infos.get(idx).map(|d| d.is_focusrite).unwrap_or(false)
@@ -1082,13 +1252,13 @@ impl StrumBoxApp {
                                             .color(if input_muted {
                                                 Color32::WHITE
                                             } else {
-                                                theme::TEXT_SECONDARY
+                                                theme::text_secondary()
                                             }),
                                     )
                                     .fill(if input_muted {
                                         theme::RECORD_RED
                                     } else {
-                                        theme::SUBTLE_BG
+                                        theme::subtle_bg()
                                     })
                                     .corner_radius(CornerRadius::same(6))
                                     .min_size(egui::vec2(48.0, 20.0));
@@ -1107,9 +1277,9 @@ impl StrumBoxApp {
                                                 RichText::new("Refresh")
                                                     .size(11.0)
                                                     .strong()
-                                                    .color(theme::TEXT_SECONDARY),
+                                                    .color(theme::text_secondary()),
                                             )
-                                            .fill(theme::SUBTLE_BG)
+                                            .fill(theme::subtle_bg())
                                             .corner_radius(CornerRadius::same(6))
                                             .min_size(egui::vec2(52.0, 20.0)),
                                         )
@@ -1161,7 +1331,7 @@ impl StrumBoxApp {
                                         RichText::new("Plug:")
                                             .size(12.0)
                                             .strong()
-                                            .color(theme::TEXT_MUTED),
+                                            .color(theme::text_muted()),
                                     );
                                     for ch_mode in [
                                         InputChannelMode::Input1,
@@ -1176,13 +1346,13 @@ impl StrumBoxApp {
                                                 .color(if active {
                                                     Color32::WHITE
                                                 } else {
-                                                    theme::TEXT_SECONDARY
+                                                    theme::text_secondary()
                                                 }),
                                         )
                                         .fill(if active {
                                             theme::SKY_BLUE
                                         } else {
-                                            theme::SUBTLE_BG
+                                            theme::subtle_bg()
                                         })
                                         .corner_radius(CornerRadius::same(8))
                                         .min_size(egui::vec2(44.0, 24.0));
@@ -1202,25 +1372,27 @@ impl StrumBoxApp {
 
                     // Speakers Output Card (with Playback Mute!)
                     egui::Frame::new()
-                        .fill(theme::CANVAS_BG)
+                        .fill(theme::canvas_bg())
                         .stroke(Stroke::new(
                             1.0_f32,
                             if output_muted {
-                                theme::CLIP_BORDER
+                                theme::clip_border()
                             } else {
-                                theme::LIGHT_BORDER
+                                theme::light_border()
                             },
                         ))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
+                            ui.set_height(GEAR_CARD_INNER_HEIGHT);
                             ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0;
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new("Speakers (Playback)")
                                             .size(12.0)
                                             .strong()
-                                            .color(theme::TEXT_MUTED),
+                                            .color(theme::text_muted()),
                                     );
 
                                     // Master Playback Mute button!
@@ -1231,13 +1403,13 @@ impl StrumBoxApp {
                                             .color(if output_muted {
                                                 Color32::WHITE
                                             } else {
-                                                theme::TEXT_SECONDARY
+                                                theme::text_secondary()
                                             }),
                                     )
                                     .fill(if output_muted {
                                         theme::RECORD_RED
                                     } else {
-                                        theme::SUBTLE_BG
+                                        theme::subtle_bg()
                                     })
                                     .corner_radius(CornerRadius::same(6))
                                     .min_size(egui::vec2(48.0, 20.0));
@@ -1300,17 +1472,22 @@ impl StrumBoxApp {
                                     RichText::new(rate_str)
                                         .size(11.5)
                                         .color(if output_muted {
-                                            theme::CLIP_TEXT
+                                            theme::clip_text()
                                         } else {
-                                            theme::TEXT_MUTED
+                                            theme::text_muted()
                                         }),
                                 );
                             });
                         });
 
-                    // Live Guitar Input Meter
-                    self.meter
-                        .show(ui, self.audio.input_rate.is_some() && !input_muted);
+                    // Live Guitar Input Meter (sized cleanly to remaining row width)
+                    let meter_inner_w = (row_right - ui.cursor().left() - 26.0).clamp(180.0, 440.0);
+                    self.meter.show(
+                        ui,
+                        self.audio.input_rate.is_some() && !input_muted,
+                        meter_inner_w,
+                        GEAR_CARD_INNER_HEIGHT,
+                    );
                 });
             });
     }
@@ -1324,8 +1501,8 @@ impl StrumBoxApp {
         let display_frames = self.current_playhead();
 
         egui::Frame::new()
-            .fill(theme::TRANSPORT_BG)
-            .stroke(Stroke::new(1.0_f32, theme::LIGHT_BORDER))
+            .fill(theme::transport_bg())
+            .stroke(Stroke::new(1.0_f32, theme::light_border()))
             .inner_margin(egui::Margin::symmetric(18, 10))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -1334,9 +1511,9 @@ impl StrumBoxApp {
                         RichText::new("|<<")
                             .size(14.5)
                             .strong()
-                            .color(theme::TEXT_PRIMARY),
+                            .color(theme::text_primary()),
                     )
-                    .fill(theme::SUBTLE_BG)
+                    .fill(theme::subtle_bg())
                     .corner_radius(CornerRadius::same(14))
                     .min_size(egui::vec2(44.0, 40.0));
                     if ui
@@ -1433,12 +1610,12 @@ impl StrumBoxApp {
                             .size(12.5)
                             .strong()
                             .color(if can_undo {
-                                theme::TEXT_PRIMARY
+                                theme::text_primary()
                             } else {
-                                theme::TEXT_MUTED
+                                theme::text_muted()
                             }),
                     )
-                    .fill(theme::SUBTLE_BG)
+                    .fill(theme::subtle_bg())
                     .corner_radius(CornerRadius::same(14))
                     .min_size(egui::vec2(54.0, 40.0));
                     if ui
@@ -1466,7 +1643,7 @@ impl StrumBoxApp {
                                 ui.label(
                                     RichText::new("•")
                                         .size(14.0)
-                                        .color(theme::TEXT_MUTED),
+                                        .color(theme::text_muted()),
                                 );
                                 ui.label(
                                     RichText::new(self.format_bar_beat(display_frames))
@@ -1520,20 +1697,20 @@ impl StrumBoxApp {
                             .color(if click_on {
                                 Color32::from_rgb(0xB4, 0x53, 0x09)
                             } else {
-                                theme::TEXT_MUTED
+                                theme::text_muted()
                             }),
                     )
                     .fill(if click_on {
                         Color32::from_rgb(0xFE, 0xF3, 0xC7)
                     } else {
-                        theme::CARD_BG
+                        theme::card_bg()
                     })
                     .stroke(Stroke::new(
                         1.0_f32,
                         if click_on {
                             Color32::from_rgb(0xFC, 0xD3, 0x4D)
                         } else {
-                            theme::BORDER_COLOR
+                            theme::border_color()
                         },
                     ))
                     .corner_radius(CornerRadius::same(10))
@@ -1551,8 +1728,8 @@ impl StrumBoxApp {
                     // BPM Stepper
                     let mut bpm_changed = false;
                     egui::Frame::new()
-                        .fill(theme::CARD_BG)
-                        .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+                        .fill(theme::card_bg())
+                        .stroke(Stroke::new(1.0_f32, theme::border_color()))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(egui::Margin::symmetric(3, 2))
                         .show(ui, |ui| {
@@ -1561,7 +1738,7 @@ impl StrumBoxApp {
                                 if ui
                                     .add(
                                         egui::Button::new(RichText::new("-").size(13.5).strong())
-                                            .fill(theme::SUBTLE_BG)
+                                            .fill(theme::subtle_bg())
                                             .corner_radius(CornerRadius::same(7))
                                             .min_size(egui::vec2(22.0, 26.0)),
                                     )
@@ -1587,7 +1764,7 @@ impl StrumBoxApp {
                                 if ui
                                     .add(
                                         egui::Button::new(RichText::new("+").size(13.5).strong())
-                                            .fill(theme::SUBTLE_BG)
+                                            .fill(theme::subtle_bg())
                                             .corner_radius(CornerRadius::same(7))
                                             .min_size(egui::vec2(22.0, 26.0)),
                                     )
@@ -1604,29 +1781,38 @@ impl StrumBoxApp {
                         self.sync_metronome_to_audio();
                     }
 
-                    // 4-Beat Count-In Toggle
+                    // Count-In Toggle
                     let ci_on = self.project.count_in_enabled;
                     let ci_btn = egui::Button::new(
                         RichText::new(if ci_on { "Count-In" } else { "No Count" })
                             .size(12.0)
                             .strong()
                             .color(if ci_on {
-                                Color32::from_rgb(0x6D, 0x28, 0xD9)
+                                theme::adaptive(
+                                    Color32::from_rgb(0x6D, 0x28, 0xD9),
+                                    Color32::from_rgb(0xC4, 0xB5, 0xFD),
+                                )
                             } else {
-                                theme::TEXT_MUTED
+                                theme::text_muted()
                             }),
                     )
                     .fill(if ci_on {
-                        Color32::from_rgb(0xED, 0xE9, 0xFE)
+                        theme::adaptive(
+                            Color32::from_rgb(0xED, 0xE9, 0xFE),
+                            Color32::from_rgb(0x2E, 0x10, 0x65),
+                        )
                     } else {
-                        theme::CARD_BG
+                        theme::card_bg()
                     })
                     .stroke(Stroke::new(
                         1.0_f32,
                         if ci_on {
-                            Color32::from_rgb(0xC4, 0xB5, 0xFD)
+                            theme::adaptive(
+                                Color32::from_rgb(0xC4, 0xB5, 0xFD),
+                                Color32::from_rgb(0x6D, 0x28, 0xD9),
+                            )
                         } else {
-                            theme::BORDER_COLOR
+                            theme::border_color()
                         },
                     ))
                     .corner_radius(CornerRadius::same(10))
@@ -1650,15 +1836,27 @@ impl StrumBoxApp {
                             .color(if loop_on {
                                 Color32::WHITE
                             } else {
-                                Color32::from_rgb(0x04, 0x78, 0x57)
+                                theme::adaptive(
+                                    Color32::from_rgb(0x04, 0x78, 0x57),
+                                    Color32::from_rgb(0x6E, 0xE7, 0xB7),
+                                )
                             }),
                     )
                     .fill(if loop_on {
                         theme::PLAY_GREEN
                     } else {
-                        Color32::from_rgb(0xEC, 0xFD, 0xF5)
+                        theme::adaptive(
+                            Color32::from_rgb(0xEC, 0xFD, 0xF5),
+                            Color32::from_rgb(0x06, 0x4E, 0x3B),
+                        )
                     })
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x6E, 0xE7, 0xB7)))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        theme::adaptive(
+                            Color32::from_rgb(0x6E, 0xE7, 0xB7),
+                            Color32::from_rgb(0x04, 0x78, 0x57),
+                        ),
+                    ))
                     .corner_radius(CornerRadius::same(10))
                     .min_size(egui::vec2(68.0, 32.0));
                     if ui
@@ -1672,8 +1870,17 @@ impl StrumBoxApp {
 
                     if self.project.loop_enabled {
                         egui::Frame::new()
-                            .fill(Color32::from_rgb(0xEC, 0xFD, 0xF5))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x6E, 0xE7, 0xB7)))
+                            .fill(theme::adaptive(
+                                Color32::from_rgb(0xEC, 0xFD, 0xF5),
+                                Color32::from_rgb(0x06, 0x4E, 0x3B),
+                            ))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                theme::adaptive(
+                                    Color32::from_rgb(0x6E, 0xE7, 0xB7),
+                                    Color32::from_rgb(0x04, 0x78, 0x57),
+                                ),
+                            ))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(egui::Margin::symmetric(6, 3))
                             .show(ui, |ui| {
@@ -1689,9 +1896,10 @@ impl StrumBoxApp {
                                     )
                                     .on_hover_text("Loop start bar");
                                     ui.label(
-                                        RichText::new("to")
-                                            .size(11.5)
-                                            .color(Color32::from_rgb(0x04, 0x78, 0x57)),
+                                        RichText::new("to").size(11.5).color(theme::adaptive(
+                                            Color32::from_rgb(0x04, 0x78, 0x57),
+                                            Color32::from_rgb(0x6E, 0xE7, 0xB7),
+                                        )),
                                     );
                                     ui.add(
                                         egui::DragValue::new(&mut self.project.loop_end_bar)
@@ -1730,22 +1938,31 @@ impl StrumBoxApp {
                             .size(12.0)
                             .strong()
                             .color(if snap_on {
-                                Color32::from_rgb(0x03, 0x69, 0xA1)
+                                theme::adaptive(
+                                    Color32::from_rgb(0x03, 0x69, 0xA1),
+                                    Color32::from_rgb(0x7D, 0xD3, 0xFC),
+                                )
                             } else {
-                                theme::TEXT_MUTED
+                                theme::text_muted()
                             }),
                     )
                     .fill(if snap_on {
-                        Color32::from_rgb(0xE0, 0xF2, 0xFE)
+                        theme::adaptive(
+                            Color32::from_rgb(0xE0, 0xF2, 0xFE),
+                            Color32::from_rgb(0x0C, 0x4A, 0x6E),
+                        )
                     } else {
-                        theme::CARD_BG
+                        theme::card_bg()
                     })
                     .stroke(Stroke::new(
                         1.0_f32,
                         if snap_on {
-                            Color32::from_rgb(0x7D, 0xD3, 0xFC)
+                            theme::adaptive(
+                                Color32::from_rgb(0x7D, 0xD3, 0xFC),
+                                Color32::from_rgb(0x03, 0x69, 0xA1),
+                            )
                         } else {
-                            theme::BORDER_COLOR
+                            theme::border_color()
                         },
                     ))
                     .corner_radius(CornerRadius::same(10))
@@ -1753,48 +1970,11 @@ impl StrumBoxApp {
                     if ui
                         .add(snap_btn)
                         .on_hover_text(
-                            "Snap clips to beat lines while dragging or cropping (hold Shift for free slide)",
+                            "Free slide or snap clips to beat lines while dragging/cropping (hold Shift to temporarily toggle)",
                         )
                         .clicked()
                     {
                         self.project.snap_to_beat = !self.project.snap_to_beat;
-                    }
-
-                    // Drum Machine Drawer Toggle Pill
-                    let drums_on = self.project.drums.enabled;
-                    let drums_label = if drums_on {
-                        "● Drums: ON"
-                    } else if self.show_drums_drawer {
-                        "Drums ▼"
-                    } else {
-                        "Drums"
-                    };
-                    let drums_btn = egui::Button::new(
-                        RichText::new(drums_label)
-                            .size(12.0)
-                            .strong()
-                            .color(if drums_on || self.show_drums_drawer {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_rgb(0x5B, 0x21, 0xB6)
-                            }),
-                    )
-                    .fill(if drums_on {
-                        Color32::from_rgb(0x7C, 0x3A, 0xED)
-                    } else if self.show_drums_drawer {
-                        Color32::from_rgb(0x8B, 0x5C, 0xF6)
-                    } else {
-                        Color32::from_rgb(0xED, 0xE9, 0xFE)
-                    })
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xA7, 0x8B, 0xFA)))
-                    .corner_radius(CornerRadius::same(10))
-                    .min_size(egui::vec2(84.0, 32.0));
-                    if ui
-                        .add(drums_btn)
-                        .on_hover_text("Open the 6-piece Drum Machine beat maker!")
-                        .clicked()
-                    {
-                        self.show_drums_drawer = !self.show_drums_drawer;
                     }
 
                     // Sync Offset Button
@@ -1805,13 +1985,13 @@ impl StrumBoxApp {
                             .color(if self.show_sync_window {
                                 Color32::WHITE
                             } else {
-                                theme::TEXT_SECONDARY
+                                theme::text_secondary()
                             }),
                     )
                     .fill(if self.show_sync_window {
                         theme::SKY_BLUE
                     } else {
-                        theme::SUBTLE_BG
+                        theme::subtle_bg()
                     })
                     .corner_radius(CornerRadius::same(10))
                     .min_size(egui::vec2(74.0, 32.0));
@@ -1842,7 +2022,7 @@ impl StrumBoxApp {
                         "Because your Focusrite input and PC speakers run separately over WASAPI, StrumBox nudges each new take earlier by this amount so your guitar lines up tightly with the click and earlier tracks.",
                     )
                     .size(12.5)
-                    .color(theme::TEXT_SECONDARY),
+                    .color(theme::text_secondary()),
                 );
                 ui.add_space(10.0);
 
@@ -1852,7 +2032,7 @@ impl StrumBoxApp {
                         RichText::new("Nudge earlier:")
                             .size(13.0)
                             .strong()
-                            .color(theme::TEXT_PRIMARY),
+                            .color(theme::text_primary()),
                     );
                     ui.add(
                         egui::Slider::new(&mut self.project.sync_offset_ms, 0..=150)
@@ -1869,7 +2049,7 @@ impl StrumBoxApp {
                         "Tip: If Track 2 sounds slightly late compared to Track 1 or the click, turn this up (e.g. 45-65 ms). If it sounds early, turn it down.",
                     )
                     .size(12.0)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
                 );
 
                 ui.add_space(8.0);
@@ -1915,7 +2095,7 @@ impl StrumBoxApp {
                 ui.label(
                     RichText::new(prompt)
                         .size(13.5)
-                        .color(theme::TEXT_PRIMARY),
+                        .color(theme::text_primary()),
                 );
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
@@ -1942,9 +2122,9 @@ impl StrumBoxApp {
                                 RichText::new("Don't Save")
                                     .size(13.0)
                                     .strong()
-                                    .color(theme::CLIP_TEXT),
+                                    .color(theme::clip_text()),
                             )
-                            .fill(theme::CLIP_BG)
+                            .fill(theme::clip_bg())
                             .corner_radius(CornerRadius::same(10))
                             .min_size(egui::vec2(96.0, 34.0)),
                         )
@@ -1959,9 +2139,9 @@ impl StrumBoxApp {
                                 RichText::new("Cancel")
                                     .size(13.0)
                                     .strong()
-                                    .color(theme::TEXT_SECONDARY),
+                                    .color(theme::text_secondary()),
                             )
-                            .fill(theme::SUBTLE_BG)
+                            .fill(theme::subtle_bg())
                             .corner_radius(CornerRadius::same(10))
                             .min_size(egui::vec2(80.0, 34.0)),
                         )
@@ -2014,7 +2194,7 @@ impl StrumBoxApp {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 20.0))
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(Color32::WHITE)
+                    .fill(theme::card_bg())
                     .stroke(Stroke::new(4.0_f32, theme::AMBER))
                     .corner_radius(CornerRadius::same(24))
                     .inner_margin(egui::Margin::symmetric(44, 26))
@@ -2045,7 +2225,7 @@ impl StrumBoxApp {
                                 let col = if i <= beat {
                                     theme::AMBER
                                 } else {
-                                    theme::LIGHT_BORDER
+                                    theme::light_border()
                                 };
                                 p.circle_filled(egui::pos2(cx, dots_rect.center().y), 7.0, col);
                             }
@@ -2057,9 +2237,9 @@ impl StrumBoxApp {
                                         RichText::new("Cancel")
                                             .size(12.5)
                                             .strong()
-                                            .color(theme::TEXT_SECONDARY),
+                                            .color(theme::text_secondary()),
                                     )
-                                    .fill(theme::SUBTLE_BG)
+                                    .fill(theme::subtle_bg())
                                     .corner_radius(CornerRadius::same(10))
                                     .min_size(egui::vec2(88.0, 30.0)),
                                 )
@@ -2075,6 +2255,68 @@ impl StrumBoxApp {
             self.stop_all();
         }
         let _ = StrokeKind::Inside;
+    }
+
+    /// Paint a crisp vector speaker-with-X icon for the track Mute button.
+    fn paint_mute_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+        let c = rect.center();
+        // Speaker base + cone (left side)
+        let body = egui::Rect::from_min_max(
+            egui::pos2(c.x - 6.2, c.y - 2.2),
+            egui::pos2(c.x - 3.6, c.y + 2.2),
+        );
+        painter.rect_filled(body, CornerRadius::same(1), color);
+
+        let cone = vec![
+            egui::pos2(c.x - 3.8, c.y - 2.2),
+            egui::pos2(c.x + 0.2, c.y - 5.2),
+            egui::pos2(c.x + 0.2, c.y + 5.2),
+            egui::pos2(c.x - 3.8, c.y + 2.2),
+        ];
+        painter.add(egui::Shape::convex_polygon(cone, color, Stroke::NONE));
+
+        // Crisp "X" mute mark (right side)
+        let x_stroke = Stroke::new(1.6_f32, color);
+        painter.line_segment(
+            [
+                egui::pos2(c.x + 2.4, c.y - 2.4),
+                egui::pos2(c.x + 6.4, c.y + 2.4),
+            ],
+            x_stroke,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(c.x + 6.4, c.y - 2.4),
+                egui::pos2(c.x + 2.4, c.y + 2.4),
+            ],
+            x_stroke,
+        );
+    }
+
+    /// Paint a crisp vector headphones icon for the track Solo button.
+    fn paint_solo_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+        let c = rect.center();
+        // Headband arch
+        let mut arch = Vec::with_capacity(11);
+        let r = 5.1_f32;
+        let cy = c.y + 0.6;
+        for i in 0..=10 {
+            let angle = std::f32::consts::PI * (1.0 - i as f32 / 10.0);
+            arch.push(egui::pos2(c.x + r * angle.cos(), cy - r * angle.sin()));
+        }
+        painter.add(egui::Shape::line(arch, Stroke::new(1.6_f32, color)));
+
+        // Left & right earcups
+        let left_cup = egui::Rect::from_min_max(
+            egui::pos2(c.x - 6.4, c.y + 0.0),
+            egui::pos2(c.x - 3.8, c.y + 5.4),
+        );
+        let right_cup = egui::Rect::from_min_max(
+            egui::pos2(c.x + 3.8, c.y + 0.0),
+            egui::pos2(c.x + 6.4, c.y + 5.4),
+        );
+        painter.rect_filled(left_cup, CornerRadius::same(2), color);
+        painter.rect_filled(right_cup, CornerRadius::same(2), color);
     }
 
     fn show_multitrack_workspace(&mut self, ui: &mut egui::Ui) {
@@ -2111,15 +2353,16 @@ impl StrumBoxApp {
             .map(|i| self.project.is_track_audible(i))
             .collect();
 
-        let available_timeline_viewport = (ui.available_width() - TRACK_HEADER_WIDTH - 4.0).max(320.0);
-        let zoomed_timeline_width = (available_timeline_viewport * self.timeline_zoom).max(320.0);
-
         egui::Frame::new()
-            .fill(theme::CARD_BG)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+            .fill(theme::card_bg())
+            .stroke(Stroke::new(1.0_f32, theme::border_color()))
             .corner_radius(CornerRadius::same(16))
-            .inner_margin(egui::Margin::same(0))
+            .inner_margin(egui::Margin::same(1))
             .show(ui, |ui| {
+                let available_timeline_viewport =
+                    (ui.available_width() - TRACK_HEADER_WIDTH).max(320.0);
+                let zoomed_timeline_width =
+                    (available_timeline_viewport * self.timeline_zoom).max(320.0);
                 let available_h = (ui.available_height() - 54.0).max(160.0);
 
                 // Outer vertical ScrollArea keeps pinned Track Headers (left) and horizontally
@@ -2141,22 +2384,28 @@ impl StrumBoxApp {
                             // ==================================================
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                                ui.spacing_mut().interact_size.y = 20.0;
                                 ui.set_width(TRACK_HEADER_WIDTH);
 
-                                // Top-left TRACKS cell (32 px exact match with ruler)
-                                egui::Frame::new()
-                                    .fill(theme::SUBTLE_BG)
-                                    .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+                                // Top-left TRACKS cell (32 px exact match with ruler, rounded nw corner)
+                                let tracks_hdr = egui::Frame::new()
+                                    .fill(theme::subtle_bg())
+                                    .corner_radius(CornerRadius {
+                                        nw: 15,
+                                        ne: 0,
+                                        sw: 0,
+                                        se: 0,
+                                    })
                                     .inner_margin(egui::Margin::symmetric(10, 6))
                                     .show(ui, |ui| {
-                                        ui.set_width(TRACK_HEADER_WIDTH - 22.0);
-                                        ui.set_height(18.0);
+                                        ui.set_width(TRACK_HEADER_WIDTH - 20.0);
+                                        ui.set_height(20.0);
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new("TRACKS")
                                                     .size(12.0)
                                                     .strong()
-                                                    .color(theme::TEXT_SECONDARY),
+                                                    .color(theme::text_secondary()),
                                             );
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -2164,12 +2413,21 @@ impl StrumBoxApp {
                                                     ui.label(
                                                         RichText::new("Vol • Pan • M/S")
                                                             .size(11.0)
-                                                            .color(theme::TEXT_MUTED),
+                                                            .color(theme::text_muted()),
                                                     );
                                                 },
                                             );
                                         });
                                     });
+                                let hdr_rect = tracks_hdr.response.rect;
+                                ui.painter().line_segment(
+                                    [hdr_rect.right_top(), hdr_rect.right_bottom()],
+                                    Stroke::new(1.0_f32, theme::border_color()),
+                                );
+                                ui.painter().line_segment(
+                                    [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
+                                    Stroke::new(1.0_f32, theme::border_color()),
+                                );
 
                                 // Stacked Track Header Cards (104 px exact match with each lane)
                                 for idx in 0..track_count {
@@ -2189,9 +2447,19 @@ impl StrumBoxApp {
                                                 egui::Sense::click()
                                             },
                                         );
+                                        let strip_radius = if idx + 1 == track_count {
+                                            CornerRadius {
+                                                nw: 0,
+                                                ne: 0,
+                                                sw: 15,
+                                                se: 0,
+                                            }
+                                        } else {
+                                            CornerRadius::ZERO
+                                        };
                                         ui.painter().rect_filled(
                                             strip_rect,
-                                            CornerRadius::ZERO,
+                                            strip_radius,
                                             track.color.accent,
                                         );
                                         if !track.is_backing && strip_resp.clicked() && !busy {
@@ -2199,19 +2467,27 @@ impl StrumBoxApp {
                                         }
 
                                         let header_bg = if is_active && !track.is_backing {
-                                            Color32::from_rgba_unmultiplied(
-                                                track.color.soft.r(),
-                                                track.color.soft.g(),
-                                                track.color.soft.b(),
-                                                150,
-                                            )
+                                            let soft = theme::track_soft_bg(
+                                                track.color.accent,
+                                                track.color.soft,
+                                            );
+                                            if theme::is_dark_mode() {
+                                                soft
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(
+                                                    soft.r(),
+                                                    soft.g(),
+                                                    soft.b(),
+                                                    150,
+                                                )
+                                            }
                                         } else {
-                                            theme::CARD_BG
+                                            theme::card_bg()
                                         };
 
                                         egui::Frame::new()
                                             .fill(header_bg)
-                                            .stroke(Stroke::new(1.0_f32, theme::LIGHT_BORDER))
+                                            .stroke(Stroke::new(1.0_f32, theme::light_border()))
                                             .inner_margin(egui::Margin::symmetric(8, 6))
                                             .show(ui, |ui| {
                                                 ui.set_width(TRACK_HEADER_WIDTH - 24.0);
@@ -2243,7 +2519,7 @@ impl StrumBoxApp {
                                                                     RichText::new("x")
                                                                         .size(11.5)
                                                                         .strong()
-                                                                        .color(theme::TEXT_MUTED),
+                                                                        .color(theme::text_muted()),
                                                                 )
                                                                 .fill(Color32::TRANSPARENT)
                                                                 .corner_radius(CornerRadius::same(6))
@@ -2329,13 +2605,13 @@ impl StrumBoxApp {
                                                                         if is_recording_this {
                                                                             theme::RECORD_RED
                                                                         } else {
-                                                                            theme::CLIP_BG
+                                                                            theme::clip_bg()
                                                                         };
                                                                     let badge_fg =
                                                                         if is_recording_this {
                                                                             Color32::WHITE
                                                                         } else {
-                                                                            theme::CLIP_TEXT
+                                                                            theme::clip_text()
                                                                         };
                                                                     egui::Frame::new()
                                                                         .fill(badge_bg)
@@ -2368,10 +2644,10 @@ impl StrumBoxApp {
                                                                                 .size(10.5)
                                                                                 .strong()
                                                                                 .color(
-                                                                                    theme::TEXT_SECONDARY,
+                                                                                    theme::text_secondary(),
                                                                                 ),
                                                                         )
-                                                                        .fill(theme::SUBTLE_BG)
+                                                                        .fill(theme::subtle_bg())
                                                                         .corner_radius(
                                                                             CornerRadius::same(7),
                                                                         )
@@ -2403,7 +2679,7 @@ impl StrumBoxApp {
                                                             RichText::new("Vol")
                                                                 .size(11.0)
                                                                 .strong()
-                                                                .color(theme::TEXT_MUTED),
+                                                                .color(theme::text_muted()),
                                                         );
 
                                                         let prev_vol = track.volume;
@@ -2430,27 +2706,53 @@ impl StrumBoxApp {
                                                             ));
                                                         }
 
-                                                        // Mute (M)
-                                                        let m_btn = egui::Button::new(
-                                                            RichText::new("M")
-                                                                .size(11.5)
-                                                                .strong()
-                                                                .color(if track.muted {
-                                                                    Color32::WHITE
-                                                                } else {
-                                                                    theme::TEXT_SECONDARY
-                                                                }),
-                                                        )
-                                                        .fill(if track.muted {
+                                                        // Mute button (speaker-with-X vector icon)
+                                                        let (m_rect, m_resp) = ui.allocate_exact_size(
+                                                            egui::vec2(26.0, 24.0),
+                                                            egui::Sense::click(),
+                                                        );
+                                                        let m_fill = if track.muted {
                                                             theme::RECORD_RED
+                                                        } else if m_resp.hovered() {
+                                                            theme::subtle_bg()
                                                         } else {
-                                                            theme::CARD_BG
-                                                        })
-                                                        .corner_radius(CornerRadius::same(7))
-                                                        .min_size(egui::vec2(25.0, 24.0));
-                                                        if ui
-                                                            .add(m_btn)
-                                                            .on_hover_text("Mute this track")
+                                                            theme::card_bg()
+                                                        };
+                                                        let m_stroke = if track.muted {
+                                                            Stroke::NONE
+                                                        } else {
+                                                            Stroke::new(1.0_f32, theme::border_color())
+                                                        };
+                                                        let m_fg = if track.muted {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            theme::text_secondary()
+                                                        };
+                                                        ui.painter().rect_filled(
+                                                            m_rect,
+                                                            CornerRadius::same(7),
+                                                            m_fill,
+                                                        );
+                                                        ui.painter().rect_stroke(
+                                                            m_rect,
+                                                            CornerRadius::same(7),
+                                                            m_stroke,
+                                                            StrokeKind::Inside,
+                                                        );
+                                                        Self::paint_mute_icon(
+                                                            ui.painter(),
+                                                            m_rect,
+                                                            m_fg,
+                                                        );
+                                                        if m_resp
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            )
+                                                            .on_hover_text(if track.muted {
+                                                                "Unmute this track"
+                                                            } else {
+                                                                "Mute this track (silence)"
+                                                            })
                                                             .clicked()
                                                         {
                                                             track.muted = !track.muted;
@@ -2464,29 +2766,53 @@ impl StrumBoxApp {
                                                             ));
                                                         }
 
-                                                        // Solo (S)
-                                                        let s_btn = egui::Button::new(
-                                                            RichText::new("S")
-                                                                .size(11.5)
-                                                                .strong()
-                                                                .color(if track.solo {
-                                                                    Color32::WHITE
-                                                                } else {
-                                                                    theme::TEXT_SECONDARY
-                                                                }),
-                                                        )
-                                                        .fill(if track.solo {
+                                                        // Solo button (headphones vector icon)
+                                                        let (s_rect, s_resp) = ui.allocate_exact_size(
+                                                            egui::vec2(26.0, 24.0),
+                                                            egui::Sense::click(),
+                                                        );
+                                                        let s_fill = if track.solo {
                                                             theme::AMBER
+                                                        } else if s_resp.hovered() {
+                                                            theme::subtle_bg()
                                                         } else {
-                                                            theme::CARD_BG
-                                                        })
-                                                        .corner_radius(CornerRadius::same(7))
-                                                        .min_size(egui::vec2(25.0, 24.0));
-                                                        if ui
-                                                            .add(s_btn)
-                                                            .on_hover_text(
-                                                                "Solo (hear only this track)",
+                                                            theme::card_bg()
+                                                        };
+                                                        let s_stroke = if track.solo {
+                                                            Stroke::NONE
+                                                        } else {
+                                                            Stroke::new(1.0_f32, theme::border_color())
+                                                        };
+                                                        let s_fg = if track.solo {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            theme::text_secondary()
+                                                        };
+                                                        ui.painter().rect_filled(
+                                                            s_rect,
+                                                            CornerRadius::same(7),
+                                                            s_fill,
+                                                        );
+                                                        ui.painter().rect_stroke(
+                                                            s_rect,
+                                                            CornerRadius::same(7),
+                                                            s_stroke,
+                                                            StrokeKind::Inside,
+                                                        );
+                                                        Self::paint_solo_icon(
+                                                            ui.painter(),
+                                                            s_rect,
+                                                            s_fg,
+                                                        );
+                                                        if s_resp
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
                                                             )
+                                                            .on_hover_text(if track.solo {
+                                                                "Turn off Solo"
+                                                            } else {
+                                                                "Solo (hear only this track)"
+                                                            })
                                                             .clicked()
                                                         {
                                                             track.solo = !track.solo;
@@ -2530,9 +2856,9 @@ impl StrumBoxApp {
                                                                 RichText::new("Clr")
                                                                     .size(10.5)
                                                                     .strong()
-                                                                    .color(theme::TEXT_MUTED),
+                                                                    .color(theme::text_muted()),
                                                             )
-                                                            .fill(theme::SUBTLE_BG)
+                                                            .fill(theme::subtle_bg())
                                                             .corner_radius(CornerRadius::same(7))
                                                             .min_size(egui::vec2(26.0, 24.0));
                                                             if ui
@@ -2555,12 +2881,12 @@ impl StrumBoxApp {
                                                             RichText::new("Pan")
                                                                 .size(11.0)
                                                                 .strong()
-                                                                .color(theme::TEXT_MUTED),
+                                                                .color(theme::text_muted()),
                                                         );
                                                         ui.label(
                                                             RichText::new("L")
                                                                 .size(10.5)
-                                                                .color(theme::TEXT_MUTED),
+                                                                .color(theme::text_muted()),
                                                         );
 
                                                         let prev_pan = track.pan;
@@ -2593,7 +2919,7 @@ impl StrumBoxApp {
                                                         ui.label(
                                                             RichText::new("R")
                                                                 .size(10.5)
-                                                                .color(theme::TEXT_MUTED),
+                                                                .color(theme::text_muted()),
                                                         );
                                                         ui.label(
                                                             RichText::new(Self::format_pan(
@@ -2603,7 +2929,7 @@ impl StrumBoxApp {
                                                             .monospace()
                                                             .strong()
                                                             .color(if track.pan.abs() < 0.03 {
-                                                                theme::TEXT_MUTED
+                                                                theme::text_muted()
                                                             } else {
                                                                 Color32::from_rgb(0x03, 0x69, 0xA1)
                                                             }),
@@ -2659,6 +2985,7 @@ impl StrumBoxApp {
                                                 is_active,
                                                 is_audible,
                                                 !busy,
+                                                idx + 1 == track_count,
                                                 this_drag_kind,
                                                 snap_guide,
                                                 loop_range,
@@ -2699,10 +3026,90 @@ impl StrumBoxApp {
                     Some(format!("Added \"{new_name}\" — press Record to overdub!"));
             }
 
+            // + Add Drum Track (opens/toggles the 6-piece Drum Machine drawer)
+            let drums_on = self.project.drums.enabled;
+            let drums_label = if drums_on {
+                "● Drum Track (ON)"
+            } else if self.show_drums_drawer {
+                "Drum Track ▼"
+            } else {
+                "+ Add Drum Track"
+            };
+            let drums_btn = egui::Button::new(
+                RichText::new(drums_label)
+                    .size(13.0)
+                    .strong()
+                    .color(if drums_on || self.show_drums_drawer {
+                        Color32::WHITE
+                    } else {
+                        theme::adaptive(
+                            Color32::from_rgb(0x5B, 0x21, 0xB6),
+                            Color32::from_rgb(0xC4, 0xB5, 0xFD),
+                        )
+                    }),
+            )
+            .fill(if drums_on {
+                Color32::from_rgb(0x7C, 0x3A, 0xED)
+            } else if self.show_drums_drawer {
+                Color32::from_rgb(0x8B, 0x5C, 0xF6)
+            } else {
+                theme::adaptive(
+                    Color32::from_rgb(0xED, 0xE9, 0xFE),
+                    Color32::from_rgb(0x2E, 0x10, 0x65),
+                )
+            })
+            .stroke(Stroke::new(
+                1.0_f32,
+                theme::adaptive(
+                    Color32::from_rgb(0xA7, 0x8B, 0xFA),
+                    Color32::from_rgb(0x6D, 0x28, 0xD9),
+                ),
+            ))
+            .corner_radius(CornerRadius::same(12))
+            .min_size(egui::vec2(150.0, 34.0));
+            if ui
+                .add(drums_btn)
+                .on_hover_text("Open the 6-piece Drum Machine beat maker!")
+                .clicked()
+            {
+                self.show_drums_drawer = !self.show_drums_drawer;
+            }
+
+            // + Add Backing Track (import .MP3 or .WAV song/beat)
+            let backing_btn = egui::Button::new(
+                RichText::new("+ Add Backing Track")
+                    .size(13.0)
+                    .strong()
+                    .color(theme::adaptive(
+                        Color32::from_rgb(0x04, 0x78, 0x57),
+                        Color32::from_rgb(0x6E, 0xE7, 0xB7),
+                    )),
+            )
+            .fill(theme::adaptive(
+                Color32::from_rgb(0xEC, 0xFD, 0xF5),
+                Color32::from_rgb(0x06, 0x4E, 0x3B),
+            ))
+            .stroke(Stroke::new(
+                1.0_f32,
+                theme::adaptive(
+                    Color32::from_rgb(0x6E, 0xE7, 0xB7),
+                    Color32::from_rgb(0x04, 0x78, 0x57),
+                ),
+            ))
+            .corner_radius(CornerRadius::same(12))
+            .min_size(egui::vec2(160.0, 34.0));
+            if ui
+                .add_enabled(!busy, backing_btn)
+                .on_hover_text("Import an .MP3 or .WAV drum beat / song to play along with")
+                .clicked()
+            {
+                self.open_backing_track_dialog();
+            }
+
             // Timeline Zoom control (- | 100% | +)
             egui::Frame::new()
-                .fill(theme::CARD_BG)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+                .fill(theme::card_bg())
+                .stroke(Stroke::new(1.0_f32, theme::border_color()))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(egui::Margin::symmetric(5, 3))
                 .show(ui, |ui| {
@@ -2712,13 +3119,13 @@ impl StrumBoxApp {
                             RichText::new("Zoom")
                                 .size(11.5)
                                 .strong()
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                         if ui
                             .add_enabled(
                                 self.timeline_zoom > 1.01,
                                 egui::Button::new(RichText::new("-").size(13.0).strong())
-                                    .fill(theme::SUBTLE_BG)
+                                    .fill(theme::subtle_bg())
                                     .corner_radius(CornerRadius::same(6))
                                     .min_size(egui::vec2(24.0, 24.0)),
                             )
@@ -2741,7 +3148,7 @@ impl StrumBoxApp {
                                     .size(11.5)
                                     .monospace()
                                     .strong()
-                                    .color(theme::TEXT_PRIMARY),
+                                    .color(theme::text_primary()),
                                 )
                                 .fill(Color32::TRANSPARENT)
                                 .min_size(egui::vec2(44.0, 24.0)),
@@ -2756,7 +3163,7 @@ impl StrumBoxApp {
                             .add_enabled(
                                 self.timeline_zoom < 7.99,
                                 egui::Button::new(RichText::new("+").size(13.0).strong())
-                                    .fill(theme::SUBTLE_BG)
+                                    .fill(theme::subtle_bg())
                                     .corner_radius(CornerRadius::same(6))
                                     .min_size(egui::vec2(24.0, 24.0)),
                             )
@@ -2769,19 +3176,31 @@ impl StrumBoxApp {
                 });
 
             let (pill_bg, pill_text_color, msg) = if let Some(err) = &self.audio.last_error {
-                (theme::CLIP_BG, theme::CLIP_TEXT, err.as_str())
+                (theme::clip_bg(), theme::clip_text(), err.as_str())
             } else if let Some(notice) = &self.status_notice {
                 (
-                    Color32::from_rgb(0xFE, 0xF3, 0xC7),
-                    Color32::from_rgb(0xB4, 0x53, 0x09),
+                    theme::adaptive(
+                        Color32::from_rgb(0xFE, 0xF3, 0xC7),
+                        Color32::from_rgb(0x45, 0x1A, 0x03),
+                    ),
+                    theme::adaptive(
+                        Color32::from_rgb(0xB4, 0x53, 0x09),
+                        Color32::from_rgb(0xFD, 0xE6, 0x8A),
+                    ),
                     notice.as_str(),
                 )
             } else if is_recording {
-                (theme::CLIP_BG, theme::CLIP_TEXT, "Recording...")
+                (theme::clip_bg(), theme::clip_text(), "Recording...")
             } else if self.audio.is_playing() {
                 (
-                    Color32::from_rgb(0xD1, 0xFA, 0xE5),
-                    Color32::from_rgb(0x04, 0x78, 0x57),
+                    theme::adaptive(
+                        Color32::from_rgb(0xD1, 0xFA, 0xE5),
+                        Color32::from_rgb(0x06, 0x4E, 0x3B),
+                    ),
+                    theme::adaptive(
+                        Color32::from_rgb(0x04, 0x78, 0x57),
+                        Color32::from_rgb(0x6E, 0xE7, 0xB7),
+                    ),
                     if self.project.loop_enabled {
                         "Looping section..."
                     } else {
@@ -2790,8 +3209,8 @@ impl StrumBoxApp {
                 )
             } else {
                 (
-                    theme::SUBTLE_BG,
-                    theme::TEXT_SECONDARY,
+                    theme::subtle_bg(),
+                    theme::text_secondary(),
                     "Drag clips to slide • Edges to crop",
                 )
             };
@@ -2813,7 +3232,7 @@ impl StrumBoxApp {
                 ui.label(
                     RichText::new("←/→ = Skip Bar  •  ↑ = Start  •  Ctrl+S = Save  •  Ctrl+Z = Undo")
                         .size(11.5)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 );
             });
         });
@@ -2909,8 +3328,9 @@ impl StrumBoxApp {
 
 impl eframe::App for StrumBoxApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 1. Poll background file operations, update active clip drag, & sync window title
+        // 1. Poll background file operations, update checker, active clip drag, & sync window title
         self.poll_worker();
+        self.poll_updater(ctx);
         self.update_clip_drag(ctx);
         self.update_window_title(ctx);
 
@@ -3029,7 +3449,7 @@ impl eframe::App for StrumBoxApp {
 
         // 5. Top Gear Bar + Transport & Metronome Bar
         egui::TopBottomPanel::top("gear_and_transport")
-            .frame(egui::Frame::new().fill(theme::CANVAS_BG))
+            .frame(egui::Frame::new().fill(theme::canvas_bg()))
             .show(ctx, |ui| {
                 self.show_top_gear_bar(ui);
                 self.show_transport_bar(ui);
@@ -3046,7 +3466,7 @@ impl eframe::App for StrumBoxApp {
             egui::TopBottomPanel::bottom("drum_machine_drawer")
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::CANVAS_BG)
+                        .fill(theme::canvas_bg())
                         .inner_margin(egui::Margin {
                             left: 18,
                             right: 18,
@@ -3094,7 +3514,7 @@ impl eframe::App for StrumBoxApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::CANVAS_BG)
+                    .fill(theme::canvas_bg())
                     .inner_margin(egui::Margin::symmetric(18, 12)),
             )
             .show(ctx, |ui| {

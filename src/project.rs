@@ -364,7 +364,7 @@ pub struct Project {
     pub loop_enabled: bool,
     pub loop_start_bar: usize,
     pub loop_end_bar: usize,
-    /// When true, dragging/trimming clips snaps to musical beat lines (hold Shift to slide freely).
+    /// When true, dragging/trimming clips snaps to musical beat lines (hold Shift to temporarily toggle).
     pub snap_to_beat: bool,
     /// WASAPI overdub sync compensation in milliseconds (nudges new takes earlier).
     pub sync_offset_ms: u32,
@@ -392,7 +392,7 @@ impl Project {
             loop_enabled: false,
             loop_start_bar: 1,
             loop_end_bar: 5,
-            snap_to_beat: true,
+            snap_to_beat: false,
             sync_offset_ms: 35,
             tracks: vec![t1, t2],
             active_track: 0,
@@ -445,7 +445,7 @@ impl Project {
             loop_enabled,
             loop_start_bar: ls,
             loop_end_bar: le,
-            snap_to_beat: true,
+            snap_to_beat: false,
             sync_offset_ms: sync_offset_ms.min(150),
             tracks,
             active_track: active,
