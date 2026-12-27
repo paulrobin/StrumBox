@@ -27,7 +27,8 @@ use meter::LevelMeterState;
 use tuner::TunerUiState;
 use waveform::{ClipDragKind, TimelineScale};
 
-const TRACK_HEADER_WIDTH: f32 = 278.0;
+const TRACK_STRIP_WIDTH: f32 = 18.0;
+const TRACK_HEADER_WIDTH: f32 = 290.0;
 const TRACK_ROW_HEIGHT: f32 = 104.0;
 
 enum WorkerJob {
@@ -79,6 +80,8 @@ pub struct StrumBoxApp {
     pending_confirm: Option<PendingAction>,
     /// Active clip move / crop drag gesture, if the mouse is dragging a clip right now.
     clip_drag: Option<ClipDragState>,
+    /// Active vertical track reorder drag (`from_idx` -> live `target_idx`).
+    track_drag: Option<(usize, usize)>,
     /// Collapsible bottom Drum Machine drawer state.
     show_drums_drawer: bool,
     drum_drawer: DrumDrawerState,
@@ -141,6 +144,7 @@ impl StrumBoxApp {
             worker: None,
             pending_confirm: None,
             clip_drag: None,
+            track_drag: None,
             show_drums_drawer: false,
             drum_drawer,
             tuner: TunerUiState::new(),
@@ -2319,6 +2323,50 @@ impl StrumBoxApp {
         painter.rect_filled(right_cup, CornerRadius::same(2), color);
     }
 
+    /// Render a compact, pixel-perfect centered pill button for the track card action column.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_action_pill(
+        ui: &mut egui::Ui,
+        size: egui::Vec2,
+        label: &str,
+        font: &egui::FontId,
+        fg: Color32,
+        bg: Color32,
+        enabled: bool,
+        tooltip: &str,
+    ) -> bool {
+        let sense = if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let (rect, resp) = ui.allocate_exact_size(size, sense);
+        let fill = if enabled && resp.hovered() {
+            Color32::from_rgb(
+                bg.r().saturating_add(16),
+                bg.g().saturating_add(16),
+                bg.b().saturating_add(16),
+            )
+        } else {
+            bg
+        };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), fill);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            font.clone(),
+            fg,
+        );
+        let resp = if enabled {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            resp
+        };
+        resp.on_hover_text(tooltip).clicked() && enabled
+    }
+
     fn show_multitrack_workspace(&mut self, ui: &mut egui::Ui) {
         let is_recording = self.audio.is_recording();
         let busy = is_recording || self.audio.is_counting_in() || self.is_worker_busy();
@@ -2343,9 +2391,12 @@ impl StrumBoxApp {
         let mut seek_to_frame: Option<usize> = None;
         let mut delete_track_idx: Option<usize> = None;
         let mut duplicate_track_idx: Option<usize> = None;
+        let mut repeat_track_idx: Option<usize> = None;
         let mut clear_track_idx: Option<usize> = None;
         let mut reset_trim_idx: Option<usize> = None;
+        let mut move_track_req: Option<(usize, usize)> = None;
         let mut start_drag: Option<(usize, waveform::ClipDragStart)> = None;
+        let mut first_track_top_y: Option<f32> = None;
         let mut mix_updates: Vec<(usize, f32, f32, bool, bool)> = Vec::new();
         let mut any_edit = false;
 
@@ -2353,7 +2404,7 @@ impl StrumBoxApp {
             .map(|i| self.project.is_track_audible(i))
             .collect();
 
-        egui::Frame::new()
+        let timeline_card = egui::Frame::new()
             .fill(theme::card_bg())
             .stroke(Stroke::new(1.0_f32, theme::border_color()))
             .corner_radius(CornerRadius::same(16))
@@ -2438,15 +2489,14 @@ impl StrumBoxApp {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 0.0;
 
-                                        // 6 px Color Accent Strip
-                                        let (strip_rect, strip_resp) = ui.allocate_exact_size(
-                                            egui::vec2(6.0, TRACK_ROW_HEIGHT),
-                                            if track.is_backing {
-                                                egui::Sense::hover()
-                                            } else {
-                                                egui::Sense::click()
-                                            },
+                                        // 18 px Color Reorder Strip: ▲ up button, ⋮⋮ drag grip, ▼ down button
+                                        let (strip_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(TRACK_STRIP_WIDTH, TRACK_ROW_HEIGHT),
+                                            egui::Sense::hover(),
                                         );
+                                        if idx == 0 {
+                                            first_track_top_y = Some(strip_rect.top());
+                                        }
                                         let strip_radius = if idx + 1 == track_count {
                                             CornerRadius {
                                                 nw: 0,
@@ -2462,8 +2512,159 @@ impl StrumBoxApp {
                                             strip_radius,
                                             track.color.accent,
                                         );
-                                        if !track.is_backing && strip_resp.clicked() && !busy {
+
+                                        let can_up = !busy && idx > 0;
+                                        let can_down = !busy && idx + 1 < track_count;
+
+                                        // Top 24 px: Move Track Up (▲)
+                                        let up_rect = egui::Rect::from_min_max(
+                                            strip_rect.left_top(),
+                                            egui::pos2(strip_rect.right(), strip_rect.top() + 24.0),
+                                        );
+                                        let up_resp = ui.interact(
+                                            up_rect,
+                                            ui.id().with(("track_up", track.id)),
+                                            if can_up {
+                                                egui::Sense::click()
+                                            } else {
+                                                egui::Sense::hover()
+                                            },
+                                        );
+                                        if can_up && up_resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                up_rect.shrink(2.0),
+                                                CornerRadius::same(4),
+                                                Color32::from_rgba_unmultiplied(0, 0, 0, 55),
+                                            );
+                                        }
+                                        let uc = up_rect.center();
+                                        let up_col = if can_up {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 70)
+                                        };
+                                        ui.painter().add(egui::Shape::convex_polygon(
+                                            vec![
+                                                egui::pos2(uc.x, uc.y - 3.2),
+                                                egui::pos2(uc.x + 4.2, uc.y + 2.8),
+                                                egui::pos2(uc.x - 4.2, uc.y + 2.8),
+                                            ],
+                                            up_col,
+                                            Stroke::NONE,
+                                        ));
+                                        if can_up {
+                                            if up_resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text("Move track up")
+                                                .clicked()
+                                            {
+                                                move_track_req = Some((idx, idx - 1));
+                                            }
+                                        }
+
+                                        // Middle 56 px: Drag-to-Reorder Grip (⋮⋮)
+                                        let grip_rect = egui::Rect::from_min_max(
+                                            egui::pos2(strip_rect.left(), strip_rect.top() + 24.0),
+                                            egui::pos2(
+                                                strip_rect.right(),
+                                                strip_rect.bottom() - 24.0,
+                                            ),
+                                        );
+                                        let grip_resp = ui.interact(
+                                            grip_rect,
+                                            ui.id().with(("track_grip", track.id)),
+                                            if !busy && track_count > 1 {
+                                                egui::Sense::click_and_drag()
+                                            } else if !track.is_backing {
+                                                egui::Sense::click()
+                                            } else {
+                                                egui::Sense::hover()
+                                            },
+                                        );
+                                        let gc = grip_rect.center();
+                                        let dot_col = if track_count > 1 {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 195)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 80)
+                                        };
+                                        for row in [-1.0_f32, 0.0, 1.0] {
+                                            for col in [-2.3_f32, 2.3] {
+                                                ui.painter().circle_filled(
+                                                    egui::pos2(gc.x + col, gc.y + row * 5.2),
+                                                    1.3,
+                                                    dot_col,
+                                                );
+                                            }
+                                        }
+                                        if !busy && track_count > 1 {
+                                            if grip_resp.drag_started() {
+                                                self.track_drag = Some((idx, idx));
+                                            }
+                                            let cursor = if self.track_drag.is_some() {
+                                                egui::CursorIcon::Grabbing
+                                            } else {
+                                                egui::CursorIcon::Grab
+                                            };
+                                            let grip_resp = grip_resp
+                                                .on_hover_cursor(cursor)
+                                                .on_hover_text("Drag up/down to reorder track");
+                                            if !track.is_backing && grip_resp.clicked() {
+                                                select_track_idx = Some(idx);
+                                            }
+                                        } else if !track.is_backing
+                                            && grip_resp.clicked()
+                                            && !busy
+                                        {
                                             select_track_idx = Some(idx);
+                                        }
+
+                                        // Bottom 24 px: Move Track Down (▼)
+                                        let down_rect = egui::Rect::from_min_max(
+                                            egui::pos2(
+                                                strip_rect.left(),
+                                                strip_rect.bottom() - 24.0,
+                                            ),
+                                            strip_rect.right_bottom(),
+                                        );
+                                        let down_resp = ui.interact(
+                                            down_rect,
+                                            ui.id().with(("track_down", track.id)),
+                                            if can_down {
+                                                egui::Sense::click()
+                                            } else {
+                                                egui::Sense::hover()
+                                            },
+                                        );
+                                        if can_down && down_resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                down_rect.shrink(2.0),
+                                                CornerRadius::same(4),
+                                                Color32::from_rgba_unmultiplied(0, 0, 0, 55),
+                                            );
+                                        }
+                                        let dc = down_rect.center();
+                                        let down_col = if can_down {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 70)
+                                        };
+                                        ui.painter().add(egui::Shape::convex_polygon(
+                                            vec![
+                                                egui::pos2(dc.x - 4.2, dc.y - 2.8),
+                                                egui::pos2(dc.x + 4.2, dc.y - 2.8),
+                                                egui::pos2(dc.x, dc.y + 3.2),
+                                            ],
+                                            down_col,
+                                            Stroke::NONE,
+                                        ));
+                                        if can_down {
+                                            if down_resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text("Move track down")
+                                                .clicked()
+                                            {
+                                                move_track_req = Some((idx, idx + 1));
+                                            }
                                         }
 
                                         let header_bg = if is_active && !track.is_backing {
@@ -2490,450 +2691,594 @@ impl StrumBoxApp {
                                             .stroke(Stroke::new(1.0_f32, theme::light_border()))
                                             .inner_margin(egui::Margin::symmetric(8, 6))
                                             .show(ui, |ui| {
-                                                ui.set_width(TRACK_HEADER_WIDTH - 24.0);
+                                                ui.set_width(
+                                                    TRACK_HEADER_WIDTH - TRACK_STRIP_WIDTH - 18.0,
+                                                );
                                                 ui.set_height(TRACK_ROW_HEIGHT - 14.0);
 
-                                                ui.vertical(|ui| {
-                                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                                // Measure widest action button label + 4px buffer on each side
+                                                let action_font = egui::FontId::proportional(10.0);
+                                                let max_label_w = [
+                                                    "Pick", "Back", "REC", "Rec", "Dup", "Rep",
+                                                    "Clr", "Del",
+                                                ]
+                                                .iter()
+                                                .map(|lbl| {
+                                                    ui.painter()
+                                                        .layout_no_wrap(
+                                                            (*lbl).to_string(),
+                                                            action_font.clone(),
+                                                            Color32::WHITE,
+                                                        )
+                                                        .size()
+                                                        .x
+                                                })
+                                                .fold(0.0_f32, f32::max);
+                                                let action_btn_w = (max_label_w + 8.0).ceil();
+                                                let left_col_w = (TRACK_HEADER_WIDTH
+                                                    - TRACK_STRIP_WIDTH
+                                                    - 18.0
+                                                    - action_btn_w
+                                                    - 8.0)
+                                                    .max(160.0);
 
-                                                    // Row 1: Track Name + Rec Here/Select/Backing + Dup + Delete
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                                        let name_resp = ui.add(
-                                                            egui::TextEdit::singleline(
-                                                                &mut track.name,
-                                                            )
-                                                            .desired_width(114.0)
-                                                            .font(egui::TextStyle::Body),
-                                                        );
-                                                        if name_resp.changed() {
-                                                            any_edit = true;
-                                                        }
+                                                ui.horizontal_top(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 8.0;
 
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                let del_btn = egui::Button::new(
-                                                                    RichText::new("x")
-                                                                        .size(11.5)
-                                                                        .strong()
-                                                                        .color(theme::text_muted()),
+                                                    // Left column: Track Name, Vol + M/S, Pan
+                                                    ui.vertical(|ui| {
+                                                        ui.set_width(left_col_w);
+                                                        ui.spacing_mut().item_spacing.y = 6.0;
+
+                                                        // Row 1: Track Name (+ Full badge if cropped)
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                                            let name_w = if track.is_trimmed() {
+                                                                (left_col_w - 42.0).max(110.0)
+                                                            } else {
+                                                                (left_col_w - 6.0).max(140.0)
+                                                            };
+                                                            let name_resp = ui.add(
+                                                                egui::TextEdit::singleline(
+                                                                    &mut track.name,
                                                                 )
-                                                                .fill(Color32::TRANSPARENT)
+                                                                .desired_width(name_w)
+                                                                .font(egui::TextStyle::Body),
+                                                            );
+                                                            if name_resp.changed() {
+                                                                any_edit = true;
+                                                            }
+
+                                                            if track.is_trimmed() {
+                                                                let full_btn = egui::Button::new(
+                                                                    RichText::new("Full")
+                                                                        .size(10.5)
+                                                                        .strong()
+                                                                        .color(theme::adaptive(
+                                                                            Color32::from_rgb(
+                                                                                0x03, 0x69, 0xA1,
+                                                                            ),
+                                                                            Color32::from_rgb(
+                                                                                0x7D, 0xD3, 0xFC,
+                                                                            ),
+                                                                        )),
+                                                                )
+                                                                .fill(theme::adaptive(
+                                                                    Color32::from_rgb(
+                                                                        0xE0, 0xF2, 0xFE,
+                                                                    ),
+                                                                    Color32::from_rgb(
+                                                                        0x0C, 0x4A, 0x6E,
+                                                                    ),
+                                                                ))
                                                                 .corner_radius(CornerRadius::same(6))
-                                                                .min_size(egui::vec2(20.0, 22.0));
+                                                                .min_size(egui::vec2(30.0, 20.0));
                                                                 if ui
-                                                                    .add_enabled(!busy, del_btn)
+                                                                    .add_enabled(!busy, full_btn)
                                                                     .on_hover_text(
-                                                                        if track_count > 1 {
-                                                                            "Delete track (Undoable)"
-                                                                        } else {
-                                                                            "Clear track"
-                                                                        },
+                                                                        "Reset crop to full clip",
                                                                     )
                                                                     .clicked()
                                                                 {
-                                                                    delete_track_idx = Some(idx);
+                                                                    reset_trim_idx = Some(idx);
                                                                 }
+                                                            }
+                                                        });
 
-                                                                // Duplicate track button (1 click copies clip right after it!)
-                                                                if !track.is_empty() {
-                                                                    let dup_btn = egui::Button::new(
-                                                                        RichText::new("Dup")
-                                                                            .size(10.5)
+                                                        const SLIDER_PREFIX_W: f32 = 54.0;
+                                                        let shared_slider_w = (left_col_w
+                                                            - SLIDER_PREFIX_W
+                                                            - 72.0)
+                                                            .max(74.0);
+
+                                                        // Row 2: Volume slider + Mute icon + Solo icon
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                                            ui.allocate_ui_with_layout(
+                                                                egui::vec2(SLIDER_PREFIX_W, 20.0),
+                                                                egui::Layout::left_to_right(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.set_width(SLIDER_PREFIX_W);
+                                                                    ui.label(
+                                                                        RichText::new("Vol")
+                                                                            .size(11.0)
                                                                             .strong()
-                                                                            .color(Color32::from_rgb(
-                                                                                0x03, 0x69, 0xA1,
-                                                                            )),
-                                                                    )
-                                                                    .fill(Color32::from_rgb(
-                                                                        0xE0, 0xF2, 0xFE,
-                                                                    ))
-                                                                    .corner_radius(
-                                                                        CornerRadius::same(7),
-                                                                    )
-                                                                    .min_size(egui::vec2(32.0, 22.0));
-                                                                    if ui
-                                                                        .add_enabled(!busy, dup_btn)
-                                                                        .on_hover_text(
-                                                                            "Duplicate this track right after it (Undoable)",
-                                                                        )
-                                                                        .clicked()
-                                                                    {
-                                                                        duplicate_track_idx =
-                                                                            Some(idx);
-                                                                    }
-                                                                }
-
-                                                                if track.is_backing {
-                                                                    egui::Frame::new()
-                                                                        .fill(Color32::from_rgb(
-                                                                            0xD1, 0xFA, 0xE5,
-                                                                        ))
-                                                                        .stroke(Stroke::new(
-                                                                            1.0_f32,
-                                                                            Color32::from_rgb(
-                                                                                0x6E, 0xE7, 0xB7,
+                                                                            .color(
+                                                                                theme::text_muted(),
                                                                             ),
-                                                                        ))
-                                                                        .corner_radius(
-                                                                            CornerRadius::same(7),
-                                                                        )
-                                                                        .inner_margin(
-                                                                            egui::Margin::symmetric(
-                                                                                5, 2,
-                                                                            ),
-                                                                        )
-                                                                        .show(ui, |ui| {
-                                                                            ui.label(
-                                                                                RichText::new("Back")
-                                                                                    .size(10.5)
-                                                                                    .strong()
-                                                                                    .color(
-                                                                                        Color32::from_rgb(
-                                                                                            0x04,
-                                                                                            0x78,
-                                                                                            0x57,
-                                                                                        ),
-                                                                                    ),
-                                                                            );
-                                                                        });
-                                                                } else if is_active {
-                                                                    let badge_bg =
-                                                                        if is_recording_this {
-                                                                            theme::RECORD_RED
-                                                                        } else {
-                                                                            theme::clip_bg()
-                                                                        };
-                                                                    let badge_fg =
-                                                                        if is_recording_this {
-                                                                            Color32::WHITE
-                                                                        } else {
-                                                                            theme::clip_text()
-                                                                        };
-                                                                    egui::Frame::new()
-                                                                        .fill(badge_bg)
-                                                                        .corner_radius(
-                                                                            CornerRadius::same(7),
-                                                                        )
-                                                                        .inner_margin(
-                                                                            egui::Margin::symmetric(
-                                                                                5, 2,
-                                                                            ),
-                                                                        )
-                                                                        .show(ui, |ui| {
+                                                                    );
+                                                                    ui.with_layout(
+                                                                        egui::Layout::right_to_left(
+                                                                            egui::Align::Center,
+                                                                        ),
+                                                                        |ui| {
                                                                             ui.label(
                                                                                 RichText::new(
-                                                                                    if is_recording_this {
-                                                                                        "REC"
-                                                                                    } else {
-                                                                                        "Rec"
-                                                                                    },
+                                                                                    format!(
+                                                                                        "{}%",
+                                                                                        (track.volume
+                                                                                            * 100.0)
+                                                                                            .round()
+                                                                                            as i32
+                                                                                    ),
                                                                                 )
-                                                                                .size(10.5)
-                                                                                .strong()
-                                                                                .color(badge_fg),
-                                                                            );
-                                                                        });
-                                                                } else {
-                                                                    let pick_btn =
-                                                                        egui::Button::new(
-                                                                            RichText::new("Pick")
-                                                                                .size(10.5)
-                                                                                .strong()
+                                                                                .size(10.0)
+                                                                                .monospace()
                                                                                 .color(
                                                                                     theme::text_secondary(),
                                                                                 ),
-                                                                        )
-                                                                        .fill(theme::subtle_bg())
-                                                                        .corner_radius(
-                                                                            CornerRadius::same(7),
-                                                                        )
-                                                                        .min_size(egui::vec2(
-                                                                            36.0, 22.0,
-                                                                        ));
-                                                                    if ui
-                                                                        .add_enabled(
-                                                                            !busy,
-                                                                            pick_btn,
-                                                                        )
-                                                                        .on_hover_text(
-                                                                            "Target this lane for recording",
-                                                                        )
-                                                                        .clicked()
-                                                                    {
-                                                                        select_track_idx =
-                                                                            Some(idx);
-                                                                    }
-                                                                }
-                                                            },
-                                                        );
-                                                    });
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                },
+                                                            );
 
-                                                    // Row 2: Volume slider + M + S + Full + Clr
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                                        ui.label(
-                                                            RichText::new("Vol")
-                                                                .size(11.0)
-                                                                .strong()
-                                                                .color(theme::text_muted()),
-                                                        );
-
-                                                        let prev_vol = track.volume;
-                                                        ui.spacing_mut().slider_width = 76.0;
-                                                        ui.add(
-                                                            egui::Slider::new(
-                                                                &mut track.volume,
-                                                                0.0..=1.2,
-                                                            )
-                                                            .show_value(false),
-                                                        )
-                                                        .on_hover_text(format!(
-                                                            "Volume: {}%",
-                                                            (track.volume * 100.0).round() as i32
-                                                        ));
-                                                        if (track.volume - prev_vol).abs() > 1e-4 {
-                                                            any_edit = true;
-                                                            mix_updates.push((
-                                                                track.id,
-                                                                track.volume,
-                                                                track.pan,
-                                                                track.muted,
-                                                                track.solo,
-                                                            ));
-                                                        }
-
-                                                        // Mute button (speaker-with-X vector icon)
-                                                        let (m_rect, m_resp) = ui.allocate_exact_size(
-                                                            egui::vec2(26.0, 24.0),
-                                                            egui::Sense::click(),
-                                                        );
-                                                        let m_fill = if track.muted {
-                                                            theme::RECORD_RED
-                                                        } else if m_resp.hovered() {
-                                                            theme::subtle_bg()
-                                                        } else {
-                                                            theme::card_bg()
-                                                        };
-                                                        let m_stroke = if track.muted {
-                                                            Stroke::NONE
-                                                        } else {
-                                                            Stroke::new(1.0_f32, theme::border_color())
-                                                        };
-                                                        let m_fg = if track.muted {
-                                                            Color32::WHITE
-                                                        } else {
-                                                            theme::text_secondary()
-                                                        };
-                                                        ui.painter().rect_filled(
-                                                            m_rect,
-                                                            CornerRadius::same(7),
-                                                            m_fill,
-                                                        );
-                                                        ui.painter().rect_stroke(
-                                                            m_rect,
-                                                            CornerRadius::same(7),
-                                                            m_stroke,
-                                                            StrokeKind::Inside,
-                                                        );
-                                                        Self::paint_mute_icon(
-                                                            ui.painter(),
-                                                            m_rect,
-                                                            m_fg,
-                                                        );
-                                                        if m_resp
-                                                            .on_hover_cursor(
-                                                                egui::CursorIcon::PointingHand,
-                                                            )
-                                                            .on_hover_text(if track.muted {
-                                                                "Unmute this track"
-                                                            } else {
-                                                                "Mute this track (silence)"
-                                                            })
-                                                            .clicked()
-                                                        {
-                                                            track.muted = !track.muted;
-                                                            any_edit = true;
-                                                            mix_updates.push((
-                                                                track.id,
-                                                                track.volume,
-                                                                track.pan,
-                                                                track.muted,
-                                                                track.solo,
-                                                            ));
-                                                        }
-
-                                                        // Solo button (headphones vector icon)
-                                                        let (s_rect, s_resp) = ui.allocate_exact_size(
-                                                            egui::vec2(26.0, 24.0),
-                                                            egui::Sense::click(),
-                                                        );
-                                                        let s_fill = if track.solo {
-                                                            theme::AMBER
-                                                        } else if s_resp.hovered() {
-                                                            theme::subtle_bg()
-                                                        } else {
-                                                            theme::card_bg()
-                                                        };
-                                                        let s_stroke = if track.solo {
-                                                            Stroke::NONE
-                                                        } else {
-                                                            Stroke::new(1.0_f32, theme::border_color())
-                                                        };
-                                                        let s_fg = if track.solo {
-                                                            Color32::WHITE
-                                                        } else {
-                                                            theme::text_secondary()
-                                                        };
-                                                        ui.painter().rect_filled(
-                                                            s_rect,
-                                                            CornerRadius::same(7),
-                                                            s_fill,
-                                                        );
-                                                        ui.painter().rect_stroke(
-                                                            s_rect,
-                                                            CornerRadius::same(7),
-                                                            s_stroke,
-                                                            StrokeKind::Inside,
-                                                        );
-                                                        Self::paint_solo_icon(
-                                                            ui.painter(),
-                                                            s_rect,
-                                                            s_fg,
-                                                        );
-                                                        if s_resp
-                                                            .on_hover_cursor(
-                                                                egui::CursorIcon::PointingHand,
-                                                            )
-                                                            .on_hover_text(if track.solo {
-                                                                "Turn off Solo"
-                                                            } else {
-                                                                "Solo (hear only this track)"
-                                                            })
-                                                            .clicked()
-                                                        {
-                                                            track.solo = !track.solo;
-                                                            any_edit = true;
-                                                            mix_updates.push((
-                                                                track.id,
-                                                                track.volume,
-                                                                track.pan,
-                                                                track.muted,
-                                                                track.solo,
-                                                            ));
-                                                        }
-
-                                                        if track.is_trimmed() {
-                                                            let full_btn = egui::Button::new(
-                                                                RichText::new("Full")
-                                                                    .size(10.5)
-                                                                    .strong()
-                                                                    .color(Color32::from_rgb(
-                                                                        0x03, 0x69, 0xA1,
-                                                                    )),
-                                                            )
-                                                            .fill(Color32::from_rgb(
-                                                                0xE0, 0xF2, 0xFE,
-                                                            ))
-                                                            .corner_radius(CornerRadius::same(7))
-                                                            .min_size(egui::vec2(30.0, 24.0));
-                                                            if ui
-                                                                .add_enabled(!busy, full_btn)
-                                                                .on_hover_text(
-                                                                    "Reset crop to full clip",
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                reset_trim_idx = Some(idx);
-                                                            }
-                                                        }
-
-                                                        if !track.is_backing && !track.is_empty() {
-                                                            let clr_btn = egui::Button::new(
-                                                                RichText::new("Clr")
-                                                                    .size(10.5)
-                                                                    .strong()
-                                                                    .color(theme::text_muted()),
-                                                            )
-                                                            .fill(theme::subtle_bg())
-                                                            .corner_radius(CornerRadius::same(7))
-                                                            .min_size(egui::vec2(26.0, 24.0));
-                                                            if ui
-                                                                .add_enabled(!busy, clr_btn)
-                                                                .on_hover_text(format!(
-                                                                    "Clear {:.1}s take (Undoable)",
-                                                                    track.duration_seconds()
-                                                                ))
-                                                                .clicked()
-                                                            {
-                                                                clear_track_idx = Some(idx);
-                                                            }
-                                                        }
-                                                    });
-
-                                                    // Row 3: Stereo Pan (L — C — R, double-click to center!)
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                                        ui.label(
-                                                            RichText::new("Pan")
-                                                                .size(11.0)
-                                                                .strong()
-                                                                .color(theme::text_muted()),
-                                                        );
-                                                        ui.label(
-                                                            RichText::new("L")
-                                                                .size(10.5)
-                                                                .color(theme::text_muted()),
-                                                        );
-
-                                                        let prev_pan = track.pan;
-                                                        ui.spacing_mut().slider_width = 112.0;
-                                                        let pan_resp = ui
-                                                            .add(
+                                                            let prev_vol = track.volume;
+                                                            ui.spacing_mut().slider_width =
+                                                                shared_slider_w;
+                                                            ui.add(
                                                                 egui::Slider::new(
-                                                                    &mut track.pan,
-                                                                    -1.0..=1.0,
+                                                                    &mut track.volume,
+                                                                    0.0..=1.2,
                                                                 )
                                                                 .show_value(false),
                                                             )
-                                                            .on_hover_text(
-                                                                "Pan Left / Right (double-click to center)",
-                                                            );
-                                                        if pan_resp.double_clicked() {
-                                                            track.pan = 0.0;
-                                                        }
-                                                        if (track.pan - prev_pan).abs() > 1e-4 {
-                                                            any_edit = true;
-                                                            mix_updates.push((
-                                                                track.id,
-                                                                track.volume,
-                                                                track.pan,
-                                                                track.muted,
-                                                                track.solo,
+                                                            .on_hover_text(format!(
+                                                                "Volume: {}%",
+                                                                (track.volume * 100.0).round()
+                                                                    as i32
                                                             ));
+                                                            if (track.volume - prev_vol).abs() > 1e-4
+                                                            {
+                                                                any_edit = true;
+                                                                mix_updates.push((
+                                                                    track.id,
+                                                                    track.volume,
+                                                                    track.pan,
+                                                                    track.muted,
+                                                                    track.solo,
+                                                                ));
+                                                            }
+
+                                                            // Mute button (speaker-with-X vector icon)
+                                                            let (m_rect, m_resp) = ui
+                                                                .allocate_exact_size(
+                                                                    egui::vec2(26.0, 24.0),
+                                                                    egui::Sense::click(),
+                                                                );
+                                                            let m_fill = if track.muted {
+                                                                theme::RECORD_RED
+                                                            } else if m_resp.hovered() {
+                                                                theme::subtle_bg()
+                                                            } else {
+                                                                theme::card_bg()
+                                                            };
+                                                            let m_stroke = if track.muted {
+                                                                Stroke::NONE
+                                                            } else {
+                                                                Stroke::new(
+                                                                    1.0_f32,
+                                                                    theme::border_color(),
+                                                                )
+                                                            };
+                                                            let m_fg = if track.muted {
+                                                                Color32::WHITE
+                                                            } else {
+                                                                theme::text_secondary()
+                                                            };
+                                                            ui.painter().rect_filled(
+                                                                m_rect,
+                                                                CornerRadius::same(7),
+                                                                m_fill,
+                                                            );
+                                                            ui.painter().rect_stroke(
+                                                                m_rect,
+                                                                CornerRadius::same(7),
+                                                                m_stroke,
+                                                                StrokeKind::Inside,
+                                                            );
+                                                            Self::paint_mute_icon(
+                                                                ui.painter(),
+                                                                m_rect,
+                                                                m_fg,
+                                                            );
+                                                            if m_resp
+                                                                .on_hover_cursor(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                )
+                                                                .on_hover_text(if track.muted {
+                                                                    "Unmute this track"
+                                                                } else {
+                                                                    "Mute this track (silence)"
+                                                                })
+                                                                .clicked()
+                                                            {
+                                                                track.muted = !track.muted;
+                                                                any_edit = true;
+                                                                mix_updates.push((
+                                                                    track.id,
+                                                                    track.volume,
+                                                                    track.pan,
+                                                                    track.muted,
+                                                                    track.solo,
+                                                                ));
+                                                            }
+
+                                                            // Solo button (headphones vector icon)
+                                                            let (s_rect, s_resp) = ui
+                                                                .allocate_exact_size(
+                                                                    egui::vec2(26.0, 24.0),
+                                                                    egui::Sense::click(),
+                                                                );
+                                                            let s_fill = if track.solo {
+                                                                theme::AMBER
+                                                            } else if s_resp.hovered() {
+                                                                theme::subtle_bg()
+                                                            } else {
+                                                                theme::card_bg()
+                                                            };
+                                                            let s_stroke = if track.solo {
+                                                                Stroke::NONE
+                                                            } else {
+                                                                Stroke::new(
+                                                                    1.0_f32,
+                                                                    theme::border_color(),
+                                                                )
+                                                            };
+                                                            let s_fg = if track.solo {
+                                                                Color32::WHITE
+                                                            } else {
+                                                                theme::text_secondary()
+                                                            };
+                                                            ui.painter().rect_filled(
+                                                                s_rect,
+                                                                CornerRadius::same(7),
+                                                                s_fill,
+                                                            );
+                                                            ui.painter().rect_stroke(
+                                                                s_rect,
+                                                                CornerRadius::same(7),
+                                                                s_stroke,
+                                                                StrokeKind::Inside,
+                                                            );
+                                                            Self::paint_solo_icon(
+                                                                ui.painter(),
+                                                                s_rect,
+                                                                s_fg,
+                                                            );
+                                                            if s_resp
+                                                                .on_hover_cursor(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                )
+                                                                .on_hover_text(if track.solo {
+                                                                    "Turn off Solo"
+                                                                } else {
+                                                                    "Solo (hear only this track)"
+                                                                })
+                                                                .clicked()
+                                                            {
+                                                                track.solo = !track.solo;
+                                                                any_edit = true;
+                                                                mix_updates.push((
+                                                                    track.id,
+                                                                    track.volume,
+                                                                    track.pan,
+                                                                    track.muted,
+                                                                    track.solo,
+                                                                ));
+                                                            }
+                                                        });
+
+                                                        // Row 3: Stereo Pan (L — C — R, aligned with Vol slider!)
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                                            ui.allocate_ui_with_layout(
+                                                                egui::vec2(SLIDER_PREFIX_W, 20.0),
+                                                                egui::Layout::left_to_right(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.set_width(SLIDER_PREFIX_W);
+                                                                    ui.label(
+                                                                        RichText::new("Pan")
+                                                                            .size(11.0)
+                                                                            .strong()
+                                                                            .color(
+                                                                                theme::text_muted(),
+                                                                            ),
+                                                                    );
+                                                                    ui.with_layout(
+                                                                        egui::Layout::right_to_left(
+                                                                            egui::Align::Center,
+                                                                        ),
+                                                                        |ui| {
+                                                                            ui.label(
+                                                                                RichText::new("L")
+                                                                                    .size(10.5)
+                                                                                    .color(
+                                                                                        theme::text_muted(),
+                                                                                    ),
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                },
+                                                            );
+
+                                                            let prev_pan = track.pan;
+                                                            ui.spacing_mut().slider_width =
+                                                                shared_slider_w;
+                                                            let pan_resp = ui
+                                                                .add(
+                                                                    egui::Slider::new(
+                                                                        &mut track.pan,
+                                                                        -1.0..=1.0,
+                                                                    )
+                                                                    .show_value(false),
+                                                                )
+                                                                .on_hover_text(
+                                                                    "Pan Left / Right (double-click to center)",
+                                                                );
+                                                            if pan_resp.double_clicked() {
+                                                                track.pan = 0.0;
+                                                            }
+                                                            if (track.pan - prev_pan).abs() > 1e-4 {
+                                                                any_edit = true;
+                                                                mix_updates.push((
+                                                                    track.id,
+                                                                    track.volume,
+                                                                    track.pan,
+                                                                    track.muted,
+                                                                    track.solo,
+                                                                ));
+                                                            }
+
+                                                            ui.label(
+                                                                RichText::new("R")
+                                                                    .size(10.5)
+                                                                    .color(theme::text_muted()),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(Self::format_pan(
+                                                                    track.pan,
+                                                                ))
+                                                                .size(11.0)
+                                                                .monospace()
+                                                                .strong()
+                                                                .color(if track.pan.abs() < 0.03 {
+                                                                    theme::text_muted()
+                                                                } else {
+                                                                    Color32::from_rgb(
+                                                                        0x03, 0x69, 0xA1,
+                                                                    )
+                                                                }),
+                                                            );
+                                                        });
+                                                    });
+
+                                                    // Right-hand vertical action column: Rec/Pick, Dup, Rep, Clr, Del
+                                                    ui.vertical(|ui| {
+                                                        ui.spacing_mut().interact_size.y = 16.0;
+                                                        ui.spacing_mut().button_padding =
+                                                            egui::vec2(0.0, 1.0);
+                                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                                        let btn_size =
+                                                            egui::vec2(action_btn_w, 16.0);
+                                                        let has_audio = !track.is_empty();
+
+                                                        // 1. Rec / Pick / Back
+                                                        if track.is_backing {
+                                                            let (r, _) = ui.allocate_exact_size(
+                                                                btn_size,
+                                                                egui::Sense::hover(),
+                                                            );
+                                                            ui.painter().rect_filled(
+                                                                r,
+                                                                CornerRadius::same(4),
+                                                                theme::adaptive(
+                                                                    Color32::from_rgb(
+                                                                        0xD1, 0xFA, 0xE5,
+                                                                    ),
+                                                                    Color32::from_rgb(
+                                                                        0x06, 0x4E, 0x3B,
+                                                                    ),
+                                                                ),
+                                                            );
+                                                            ui.painter().text(
+                                                                r.center(),
+                                                                egui::Align2::CENTER_CENTER,
+                                                                "Back",
+                                                                action_font.clone(),
+                                                                theme::adaptive(
+                                                                    Color32::from_rgb(
+                                                                        0x04, 0x78, 0x57,
+                                                                    ),
+                                                                    Color32::from_rgb(
+                                                                        0x6E, 0xE7, 0xB7,
+                                                                    ),
+                                                                ),
+                                                            );
+                                                        } else if is_active {
+                                                            let badge_bg = if is_recording_this {
+                                                                theme::RECORD_RED
+                                                            } else {
+                                                                theme::clip_bg()
+                                                            };
+                                                            let badge_fg = if is_recording_this {
+                                                                Color32::WHITE
+                                                            } else {
+                                                                theme::clip_text()
+                                                            };
+                                                            let (r, _) = ui.allocate_exact_size(
+                                                                btn_size,
+                                                                egui::Sense::hover(),
+                                                            );
+                                                            ui.painter().rect_filled(
+                                                                r,
+                                                                CornerRadius::same(4),
+                                                                badge_bg,
+                                                            );
+                                                            ui.painter().text(
+                                                                r.center(),
+                                                                egui::Align2::CENTER_CENTER,
+                                                                if is_recording_this {
+                                                                    "REC"
+                                                                } else {
+                                                                    "Rec"
+                                                                },
+                                                                action_font.clone(),
+                                                                badge_fg,
+                                                            );
+                                                        } else if Self::paint_action_pill(
+                                                            ui,
+                                                            btn_size,
+                                                            "Pick",
+                                                            &action_font,
+                                                            theme::text_secondary(),
+                                                            theme::subtle_bg(),
+                                                            !busy,
+                                                            "Target this lane for recording",
+                                                        ) {
+                                                            select_track_idx = Some(idx);
                                                         }
 
-                                                        ui.label(
-                                                            RichText::new("R")
-                                                                .size(10.5)
-                                                                .color(theme::text_muted()),
-                                                        );
-                                                        ui.label(
-                                                            RichText::new(Self::format_pan(
-                                                                track.pan,
-                                                            ))
-                                                            .size(11.0)
-                                                            .monospace()
-                                                            .strong()
-                                                            .color(if track.pan.abs() < 0.03 {
-                                                                theme::text_muted()
+                                                        // 2. Dup (grayed out until track has audio)
+                                                        let dup_enabled = !busy && has_audio;
+                                                        let dup_fg = if dup_enabled {
+                                                            theme::adaptive(
+                                                                Color32::from_rgb(0x03, 0x69, 0xA1),
+                                                                Color32::from_rgb(0x7D, 0xD3, 0xFC),
+                                                            )
+                                                        } else {
+                                                            theme::text_muted()
+                                                        };
+                                                        let dup_bg = if dup_enabled {
+                                                            theme::adaptive(
+                                                                Color32::from_rgb(0xE0, 0xF2, 0xFE),
+                                                                Color32::from_rgb(0x0C, 0x4A, 0x6E),
+                                                            )
+                                                        } else {
+                                                            theme::subtle_bg()
+                                                        };
+                                                        if Self::paint_action_pill(
+                                                            ui,
+                                                            btn_size,
+                                                            "Dup",
+                                                            &action_font,
+                                                            dup_fg,
+                                                            dup_bg,
+                                                            dup_enabled,
+                                                            if has_audio {
+                                                                "Duplicate onto a new track below (Undoable)"
                                                             } else {
-                                                                Color32::from_rgb(0x03, 0x69, 0xA1)
-                                                            }),
-                                                        );
+                                                                "Record or load audio first to duplicate"
+                                                            },
+                                                        ) {
+                                                            duplicate_track_idx = Some(idx);
+                                                        }
+
+                                                        // 3. Rep (grayed out until track has audio)
+                                                        let rep_enabled = !busy && has_audio;
+                                                        let rep_fg = if rep_enabled {
+                                                            theme::adaptive(
+                                                                Color32::from_rgb(0x04, 0x78, 0x57),
+                                                                Color32::from_rgb(0x6E, 0xE7, 0xB7),
+                                                            )
+                                                        } else {
+                                                            theme::text_muted()
+                                                        };
+                                                        let rep_bg = if rep_enabled {
+                                                            theme::adaptive(
+                                                                Color32::from_rgb(0xD1, 0xFA, 0xE5),
+                                                                Color32::from_rgb(0x06, 0x4E, 0x3B),
+                                                            )
+                                                        } else {
+                                                            theme::subtle_bg()
+                                                        };
+                                                        if Self::paint_action_pill(
+                                                            ui,
+                                                            btn_size,
+                                                            "Rep",
+                                                            &action_font,
+                                                            rep_fg,
+                                                            rep_bg,
+                                                            rep_enabled,
+                                                            if has_audio {
+                                                                "Repeat clip right after itself on this track (Undoable)"
+                                                            } else {
+                                                                "Record or load audio first to repeat"
+                                                            },
+                                                        ) {
+                                                            repeat_track_idx = Some(idx);
+                                                        }
+
+                                                        // 4. Clr (grayed out when empty or backing)
+                                                        let clr_enabled =
+                                                            !busy && !track.is_backing && has_audio;
+                                                        let clr_tip = if clr_enabled {
+                                                            format!(
+                                                                "Clear {:.1}s take (Undoable)",
+                                                                track.duration_seconds()
+                                                            )
+                                                        } else {
+                                                            "Clear recorded audio on this track"
+                                                                .to_string()
+                                                        };
+                                                        if Self::paint_action_pill(
+                                                            ui,
+                                                            btn_size,
+                                                            "Clr",
+                                                            &action_font,
+                                                            if clr_enabled {
+                                                                theme::text_secondary()
+                                                            } else {
+                                                                theme::text_muted()
+                                                            },
+                                                            theme::subtle_bg(),
+                                                            clr_enabled,
+                                                            &clr_tip,
+                                                        ) {
+                                                            clear_track_idx = Some(idx);
+                                                        }
+
+                                                        // 5. Del (delete track)
+                                                        if Self::paint_action_pill(
+                                                            ui,
+                                                            btn_size,
+                                                            "Del",
+                                                            &action_font,
+                                                            theme::clip_text(),
+                                                            theme::clip_bg(),
+                                                            !busy,
+                                                            if track_count > 1 {
+                                                                "Delete track (Undoable)"
+                                                            } else {
+                                                                "Clear track"
+                                                            },
+                                                        ) {
+                                                            delete_track_idx = Some(idx);
+                                                        }
                                                     });
                                                 });
                                             });
@@ -3004,6 +3349,59 @@ impl StrumBoxApp {
                         });
                     });
             });
+
+        // Live vertical track reorder drag indicator & drop handler
+        if let Some((from_idx, prev_target)) = self.track_drag {
+            let track_count = self.project.tracks.len();
+            let card_rect = timeline_card.response.rect;
+            let pointer_down = ui.ctx().input(|i| i.pointer.primary_down());
+            let pointer_y = ui.ctx().input(|i| {
+                i.pointer
+                    .interact_pos()
+                    .or(i.pointer.latest_pos())
+                    .map(|p| p.y)
+            });
+
+            if busy || track_count <= 1 || from_idx >= track_count {
+                self.track_drag = None;
+            } else if let Some(top_y) = first_track_top_y {
+                let target_idx = if let Some(py) = pointer_y {
+                    (((py - top_y) / TRACK_ROW_HEIGHT).floor() as isize)
+                        .clamp(0, track_count as isize - 1) as usize
+                } else {
+                    prev_target.min(track_count - 1)
+                };
+                self.track_drag = Some((from_idx, target_idx));
+
+                if target_idx != from_idx {
+                    let line_y = if target_idx > from_idx {
+                        top_y + (target_idx + 1) as f32 * TRACK_ROW_HEIGHT
+                    } else {
+                        top_y + target_idx as f32 * TRACK_ROW_HEIGHT
+                    }
+                    .clamp(card_rect.top() + 34.0, card_rect.bottom() - 2.0);
+
+                    let p = ui.painter();
+                    let x0 = card_rect.left() + 4.0;
+                    let x1 = card_rect.right() - 4.0;
+                    p.line_segment(
+                        [egui::pos2(x0, line_y), egui::pos2(x1, line_y)],
+                        Stroke::new(3.0_f32, theme::SKY_BLUE),
+                    );
+                    p.circle_filled(egui::pos2(x0 + 2.0, line_y), 4.5, theme::SKY_BLUE);
+                    p.circle_filled(egui::pos2(x1 - 2.0, line_y), 4.5, theme::SKY_BLUE);
+                }
+
+                if !pointer_down {
+                    self.track_drag = None;
+                    if target_idx != from_idx {
+                        move_track_req = Some((from_idx, target_idx));
+                    }
+                }
+            } else if !pointer_down {
+                self.track_drag = None;
+            }
+        }
 
         // Bottom Action Row: + Add Guitar Track + Timeline Zoom + Status Pill
         ui.add_space(8.0);
@@ -3271,9 +3669,22 @@ impl StrumBoxApp {
         if let Some(frame) = seek_to_frame {
             self.audio.seek_playback(frame);
         }
+        if let Some((from, to)) = move_track_req {
+            if let Some(msg) = self.project.move_track(from, to) {
+                self.status_notice = Some(msg);
+            }
+        }
         if let Some(idx) = duplicate_track_idx {
             self.stop_all();
             if let Some(msg) = self.project.duplicate_track(idx) {
+                self.mix_dirty = true;
+                self.sync_mix_to_audio();
+                self.status_notice = Some(msg);
+            }
+        }
+        if let Some(idx) = repeat_track_idx {
+            self.stop_all();
+            if let Some(msg) = self.project.repeat_track_clip(idx) {
                 self.mix_dirty = true;
                 self.sync_mix_to_audio();
                 self.status_notice = Some(msg);

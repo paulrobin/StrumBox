@@ -13,7 +13,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use devices::{
     list_input_devices, list_output_devices, pick_preferred_input_index,
     pick_preferred_output_index, start_input_stream, start_output_stream, AudioDeviceInfo,
-    InputShared, OutputCommand, OutputShared, TransportMode, DRUM_STEP_NONE,
+    InputShared, OutputCommand, OutputShared, ReclaimGarbage, TransportMode, DRUM_STEP_NONE,
 };
 use drums::{DrumKitSamples, DrumPattern, DrumVoice};
 use mixer::MixTrack;
@@ -23,6 +23,7 @@ use resampler::{InputChannelMode, INTERNAL_SAMPLE_RATE};
 const RECORD_RING_CAPACITY: usize = 48_000 * 4;
 const TUNER_RING_CAPACITY: usize = 16_384;
 const CMD_RING_CAPACITY: usize = 128;
+const RECLAIM_RING_CAPACITY: usize = 64;
 
 /// High-level Windows WASAPI audio engine owning separate input (Scarlett 2i2)
 /// and output (PC speakers) streams, with multi-track overdubbing, metronome, count-in, and drums.
@@ -47,6 +48,7 @@ pub struct AudioEngine {
     record_rx: Option<Consumer<f32>>,
     tuner_rx: Option<Consumer<f32>>,
     cmd_tx: Option<Producer<OutputCommand>>,
+    reclaim_rx: Option<Consumer<ReclaimGarbage>>,
 
     /// Leading samples to drop at the start of a newly recorded take to compensate
     /// for WASAPI output + input round-trip latency during overdubs / metronome / drum takes.
@@ -77,6 +79,7 @@ impl AudioEngine {
             record_rx: None,
             tuner_rx: None,
             cmd_tx: None,
+            reclaim_rx: None,
             record_skip_remaining: 0,
             input_rate: None,
             output_rate: None,
@@ -296,8 +299,14 @@ impl AudioEngine {
         self.output_shared.playhead_frames.load(Ordering::Relaxed) as usize
     }
 
-    /// Take peak input level (0.0..=1.0+) and clipping flag since last UI frame.
-    pub fn poll_input_meter(&self) -> (f32, bool) {
+    /// Take peak input level (0.0..=1.0+) and clipping flag since last UI frame,
+    /// and free any replaced audio buffers returned lock-free from the WASAPI callback thread.
+    pub fn poll_input_meter(&mut self) -> (f32, bool) {
+        if let Some(rx) = &mut self.reclaim_rx {
+            while let Ok(garbage) = rx.pop() {
+                drop(garbage);
+            }
+        }
         self.input_shared.take_peak()
     }
 
@@ -463,6 +472,7 @@ impl AudioEngine {
     fn rebuild_output_stream(&mut self) {
         self._output_stream = None;
         self.cmd_tx = None;
+        self.reclaim_rx = None;
         self.output_rate = None;
 
         let Some(idx) = self.selected_output else {
@@ -476,11 +486,13 @@ impl AudioEngine {
         };
 
         let (tx, rx) = RingBuffer::new(CMD_RING_CAPACITY);
+        let (reclaim_tx, reclaim_rx) = RingBuffer::new(RECLAIM_RING_CAPACITY);
         match start_output_stream(
             dev,
             Arc::clone(&self.output_shared),
             Arc::clone(&self.input_shared),
             rx,
+            reclaim_tx,
             self.click_enabled,
             self.bpm,
             self.drum_pattern.clone(),
@@ -489,6 +501,7 @@ impl AudioEngine {
             Ok((stream, rate, _ch)) => {
                 self._output_stream = Some(stream);
                 self.cmd_tx = Some(tx);
+                self.reclaim_rx = Some(reclaim_rx);
                 self.output_rate = Some(rate);
             }
             Err(e) => {

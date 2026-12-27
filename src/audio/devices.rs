@@ -11,8 +11,16 @@ use super::drums::{DrumKitSamples, DrumPattern, DrumSynthEngine, DrumVoice};
 use super::metronome::Metronome;
 use super::mixer::{soft_clip, MixTrack, MultiTrackMixer};
 use super::resampler::{
-    extract_input_sample, InputChannelMode, LinearResampler, INTERNAL_SAMPLE_RATE,
+    extract_input_sample, DcBlocker, InputChannelMode, StreamingResampler, INTERNAL_SAMPLE_RATE,
 };
+
+/// Replaced heap buffers returned from the audio thread to the UI thread so `free()` never
+/// executes inside a real-time WASAPI audio callback.
+#[allow(dead_code)]
+pub enum ReclaimGarbage {
+    OldTracks(Vec<MixTrack>),
+    OldKit(Arc<DrumKitSamples>),
+}
 
 /// Sentinel value in `OutputShared::drum_step` indicating no active sequencer step.
 pub const DRUM_STEP_NONE: u8 = 255;
@@ -267,7 +275,8 @@ pub fn start_input_stream(
     let sample_format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
 
-    let mut resampler = LinearResampler::new(sample_rate, INTERNAL_SAMPLE_RATE);
+    let mut dc_blocker = DcBlocker::new(sample_rate);
+    let mut resampler = StreamingResampler::new(sample_rate, INTERNAL_SAMPLE_RATE);
     let mut frame_scratch = [0.0f32; 16];
     let ch_usize = (channels as usize).max(1);
 
@@ -277,15 +286,18 @@ pub fn start_input_stream(
 
     let process_frame = |frame: &[f32],
                          shared: &InputShared,
-                         resampler: &mut LinearResampler,
+                         dc_blocker: &mut DcBlocker,
+                         resampler: &mut StreamingResampler,
                          sample_tx: &mut Producer<f32>,
                          tuner_tx: &mut Producer<f32>| {
         let mode = InputChannelMode::from_u8(shared.channel_mode.load(Ordering::Relaxed));
-        let mono = if shared.input_muted.load(Ordering::Relaxed) {
+        let raw_mono = if shared.input_muted.load(Ordering::Relaxed) {
             0.0
         } else {
             extract_input_sample(frame, mode)
         };
+        // Strip sub-20 Hz DC bias & desk rumble before metering, tuner, and recording
+        let mono = dc_blocker.process(raw_mono);
         shared.update_peak(mono.abs());
 
         let recording = shared.is_recording.load(Ordering::Acquire);
@@ -308,6 +320,7 @@ pub fn start_input_stream(
                     process_frame(
                         frame,
                         &shared,
+                        &mut dc_blocker,
                         &mut resampler,
                         &mut sample_tx,
                         &mut tuner_tx,
@@ -328,6 +341,7 @@ pub fn start_input_stream(
                     process_frame(
                         &frame_scratch[..copy_len],
                         &shared,
+                        &mut dc_blocker,
                         &mut resampler,
                         &mut sample_tx,
                         &mut tuner_tx,
@@ -348,6 +362,7 @@ pub fn start_input_stream(
                     process_frame(
                         &frame_scratch[..copy_len],
                         &shared,
+                        &mut dc_blocker,
                         &mut resampler,
                         &mut sample_tx,
                         &mut tuner_tx,
@@ -368,6 +383,7 @@ pub fn start_input_stream(
                     process_frame(
                         &frame_scratch[..copy_len],
                         &shared,
+                        &mut dc_blocker,
                         &mut resampler,
                         &mut sample_tx,
                         &mut tuner_tx,
@@ -454,6 +470,9 @@ struct OutputPlaybackState {
     bpm: u16,
     countin_pos: f64,
     pending_record_start: usize,
+    /// Smooth (~5 ms) master output mute envelope so clicking Speakers Mute never pops.
+    master_mute_gain: f32,
+    master_mute_coeff: f32,
 }
 
 impl OutputPlaybackState {
@@ -465,8 +484,10 @@ impl OutputPlaybackState {
         drum_pattern: DrumPattern,
         drum_kit_samples: Arc<DrumKitSamples>,
     ) -> Self {
+        let sr = output_rate.max(8_000) as f32;
+        let master_mute_coeff = (1.0 - (-1.0 / (0.005 * sr)).exp()).clamp(0.001, 1.0);
         Self {
-            mixer: MultiTrackMixer::new(),
+            mixer: MultiTrackMixer::with_sample_rate(output_rate),
             metronome: Metronome::new(),
             drums: DrumSynthEngine::new(output_rate, drum_pattern, drum_kit_samples),
             ref_tone: RefToneState::new(output_rate),
@@ -482,15 +503,25 @@ impl OutputPlaybackState {
             bpm: bpm.clamp(40, 240),
             countin_pos: 0.0,
             pending_record_start: 0,
+            master_mute_gain: 1.0,
+            master_mute_coeff,
         }
     }
 
     #[inline]
-    fn drain_commands(&mut self, cmd_rx: &mut Consumer<OutputCommand>, shared: &OutputShared) {
+    fn drain_commands(
+        &mut self,
+        cmd_rx: &mut Consumer<OutputCommand>,
+        reclaim_tx: &mut Producer<ReclaimGarbage>,
+        shared: &OutputShared,
+    ) {
         while let Ok(cmd) = cmd_rx.pop() {
             match cmd {
                 OutputCommand::LoadMix(tracks) => {
-                    self.mixer.set_tracks(tracks);
+                    let old_tracks = self.mixer.set_tracks(tracks);
+                    if !old_tracks.is_empty() {
+                        let _ = reclaim_tx.push(ReclaimGarbage::OldTracks(old_tracks));
+                    }
                 }
                 OutputCommand::UpdateTrack {
                     id,
@@ -518,7 +549,9 @@ impl OutputPlaybackState {
                     pattern,
                     kit_samples,
                 } => {
-                    self.drums.set_pattern(*pattern, kit_samples);
+                    if let Some(old_kit) = self.drums.set_pattern(*pattern, kit_samples) {
+                        let _ = reclaim_tx.push(ReclaimGarbage::OldKit(old_kit));
+                    }
                     if !self.drums.is_enabled() && self.loop_drums_only {
                         self.mode = TransportMode::Stopped;
                         self.loop_drums_only = false;
@@ -654,7 +687,7 @@ impl OutputPlaybackState {
                         .is_recording
                         .store(true, Ordering::Release);
 
-                    let (l, r) = self.mixer.mix_raw_stereo_at(self.pos);
+                    let (l, r) = self.mixer.mix_raw_stereo_realtime(self.pos);
                     let step = self.drums.trigger_for_transport(self.pos, self.bpm);
                     if self.drums.is_enabled() {
                         shared.drum_step.store(step as u8, Ordering::Relaxed);
@@ -705,7 +738,7 @@ impl OutputPlaybackState {
                 let (l, r) = if self.loop_drums_only {
                     (0.0, 0.0)
                 } else {
-                    self.mixer.mix_raw_stereo_at(self.pos)
+                    self.mixer.mix_raw_stereo_realtime(self.pos)
                 };
                 let step = self.drums.trigger_for_transport(self.pos, self.bpm);
                 if self.drums.is_enabled() {
@@ -726,7 +759,7 @@ impl OutputPlaybackState {
                 )
             }
             TransportMode::Overdubbing => {
-                let (l, r) = self.mixer.mix_raw_stereo_at(self.pos);
+                let (l, r) = self.mixer.mix_raw_stereo_realtime(self.pos);
                 let step = self.drums.trigger_for_transport(self.pos, self.bpm);
                 if self.drums.is_enabled() {
                     shared.drum_step.store(step as u8, Ordering::Relaxed);
@@ -749,6 +782,17 @@ impl OutputPlaybackState {
     }
 
     #[inline]
+    fn next_output_frame(&mut self, shared: &OutputShared, out_muted: bool) -> (f32, f32) {
+        let (l, r) = self.next_stereo_sample(shared);
+        let target = if out_muted { 0.0 } else { 1.0 };
+        self.master_mute_gain += (target - self.master_mute_gain) * self.master_mute_coeff;
+        if self.master_mute_gain < 1e-6 && target == 0.0 {
+            self.master_mute_gain = 0.0;
+        }
+        (l * self.master_mute_gain, r * self.master_mute_gain)
+    }
+
+    #[inline]
     fn publish_playhead(&self, shared: &OutputShared) {
         if self.mode == TransportMode::Playing || self.mode == TransportMode::Overdubbing {
             shared
@@ -765,6 +809,7 @@ pub fn start_output_stream(
     shared: Arc<OutputShared>,
     input_shared: Arc<InputShared>,
     mut cmd_rx: Consumer<OutputCommand>,
+    mut reclaim_tx: Producer<ReclaimGarbage>,
     click_enabled: bool,
     bpm: u16,
     drum_pattern: DrumPattern,
@@ -797,14 +842,10 @@ pub fn start_output_stream(
         cpal::SampleFormat::F32 => device.build_output_stream(
             &config,
             move |data: &mut [f32], _| {
-                pb.drain_commands(&mut cmd_rx, &shared);
+                pb.drain_commands(&mut cmd_rx, &mut reclaim_tx, &shared);
                 let out_muted = shared.output_muted.load(Ordering::Relaxed);
                 for frame in data.chunks_exact_mut(ch_usize) {
-                    let (mut l, mut r) = pb.next_stereo_sample(&shared);
-                    if out_muted {
-                        l = 0.0;
-                        r = 0.0;
-                    }
+                    let (l, r) = pb.next_output_frame(&shared, out_muted);
                     if ch_usize == 1 {
                         frame[0] = 0.5 * (l + r);
                     } else {
@@ -825,14 +866,10 @@ pub fn start_output_stream(
         cpal::SampleFormat::I16 => device.build_output_stream(
             &config,
             move |data: &mut [i16], _| {
-                pb.drain_commands(&mut cmd_rx, &shared);
+                pb.drain_commands(&mut cmd_rx, &mut reclaim_tx, &shared);
                 let out_muted = shared.output_muted.load(Ordering::Relaxed);
                 for frame in data.chunks_exact_mut(ch_usize) {
-                    let (mut l, mut r) = pb.next_stereo_sample(&shared);
-                    if out_muted {
-                        l = 0.0;
-                        r = 0.0;
-                    }
+                    let (l, r) = pb.next_output_frame(&shared, out_muted);
                     if ch_usize == 1 {
                         frame[0] = (0.5 * (l + r) * 32767.0) as i16;
                     } else {
@@ -855,14 +892,10 @@ pub fn start_output_stream(
         cpal::SampleFormat::U16 => device.build_output_stream(
             &config,
             move |data: &mut [u16], _| {
-                pb.drain_commands(&mut cmd_rx, &shared);
+                pb.drain_commands(&mut cmd_rx, &mut reclaim_tx, &shared);
                 let out_muted = shared.output_muted.load(Ordering::Relaxed);
                 for frame in data.chunks_exact_mut(ch_usize) {
-                    let (mut l, mut r) = pb.next_stereo_sample(&shared);
-                    if out_muted {
-                        l = 0.0;
-                        r = 0.0;
-                    }
+                    let (l, r) = pb.next_output_frame(&shared, out_muted);
                     if ch_usize == 1 {
                         frame[0] = ((0.5 * (l + r) * 32767.0) + 32768.0) as u16;
                     } else {
@@ -885,14 +918,10 @@ pub fn start_output_stream(
         cpal::SampleFormat::I32 => device.build_output_stream(
             &config,
             move |data: &mut [i32], _| {
-                pb.drain_commands(&mut cmd_rx, &shared);
+                pb.drain_commands(&mut cmd_rx, &mut reclaim_tx, &shared);
                 let out_muted = shared.output_muted.load(Ordering::Relaxed);
                 for frame in data.chunks_exact_mut(ch_usize) {
-                    let (mut l, mut r) = pb.next_stereo_sample(&shared);
-                    if out_muted {
-                        l = 0.0;
-                        r = 0.0;
-                    }
+                    let (l, r) = pb.next_output_frame(&shared, out_muted);
                     if ch_usize == 1 {
                         frame[0] = (0.5 * (l + r) as f64 * 2_147_483_647.0) as i32;
                     } else {

@@ -507,11 +507,15 @@ impl DrumSynthEngine {
         }
     }
 
-    pub fn set_pattern(&mut self, pattern: DrumPattern, kit_samples: Option<Arc<DrumKitSamples>>) {
+    /// Swap in a new drum pattern and optional kit samples, returning the old `Arc<DrumKitSamples>`
+    /// so the audio callback can hand it back to the UI thread for deallocation.
+    pub fn set_pattern(
+        &mut self,
+        pattern: DrumPattern,
+        kit_samples: Option<Arc<DrumKitSamples>>,
+    ) -> Option<Arc<DrumKitSamples>> {
         self.pattern = pattern;
-        if let Some(samples) = kit_samples {
-            self.kit_samples = samples;
-        }
+        kit_samples.map(|samples| std::mem::replace(&mut self.kit_samples, samples))
     }
 
     pub fn is_enabled(&self) -> bool {

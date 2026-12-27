@@ -325,9 +325,11 @@ pub fn export_mix_wav(
         mix_r.push(r);
     }
 
-    // If the summed mix runs hot (> 0.95), gently scale it down so every chord stays crystal clear.
-    let gain = if max_peak > 0.95 {
-        0.95 / max_peak
+    // Target -1.0 dBTP headroom ceiling (~0.89125) so inter-sample peaks never clip on
+    // phones, Bluetooth speakers, or streaming/MP3 encoders.
+    const EXPORT_CEILING: f32 = 0.89125;
+    let gain = if max_peak > EXPORT_CEILING {
+        EXPORT_CEILING / max_peak
     } else {
         1.0
     };
@@ -349,14 +351,34 @@ pub fn export_mix_wav(
     let mut writer = hound::WavWriter::create(path, spec)
         .map_err(|e| format!("Could not create .wav export file: {e}"))?;
 
+    // Fast deterministic xorshift64 PRNG for 1-LSB triangular (TPDF) dithering before i16 quantization
+    let mut rng_state: u64 = 0x5752_554D_424F_5831;
+    let mut next_tpdf = || -> f32 {
+        let mut next_u = || -> f32 {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            // Uniform in [0.0, 1.0)
+            ((rng_state >> 40) as f32) * (1.0 / 16_777_216.0)
+        };
+        // Triangular distribution in (-1.0, +1.0) LSB
+        next_u() - next_u()
+    };
+
     for i in 0..total_frames {
         let l = soft_clip(mix_l[i] * gain);
         let r = soft_clip(mix_r[i] * gain);
+        let q_l = (l.clamp(-1.0, 1.0) * 32767.0 + next_tpdf())
+            .round()
+            .clamp(-32768.0, 32767.0) as i16;
+        let q_r = (r.clamp(-1.0, 1.0) * 32767.0 + next_tpdf())
+            .round()
+            .clamp(-32768.0, 32767.0) as i16;
         writer
-            .write_sample((l.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+            .write_sample(q_l)
             .map_err(|e| format!("Error writing exported WAV: {e}"))?;
         writer
-            .write_sample((r.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+            .write_sample(q_r)
             .map_err(|e| format!("Error writing exported WAV: {e}"))?;
     }
     writer
@@ -552,9 +574,10 @@ mod tests {
         assert_eq!(spec.bits_per_sample, 16);
         let samples: Vec<i16> = reader.samples::<i16>().map(|s| s.unwrap()).collect();
         assert_eq!(samples.len(), 4_800 * 2);
-        // Mono 0.5 centered on both L and R -> ~16384
-        assert!((samples[0] - 16384).abs() <= 2);
-        assert!((samples[1] - 16384).abs() <= 2);
+        // Mono 0.5 centered with -3 dB constant-power pan (cos(pi/4)) + 1-LSB TPDF dither -> ~11585
+        let expected = (0.5 * std::f32::consts::FRAC_1_SQRT_2 * 32767.0).round() as i16;
+        assert!((samples[0] - expected).abs() <= 2);
+        assert!((samples[1] - expected).abs() <= 2);
 
         let _ = fs::remove_file(&wav_path);
     }

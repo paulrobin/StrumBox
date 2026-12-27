@@ -308,6 +308,8 @@ impl Track {
             muted: self.muted,
             solo: self.solo,
             excluded_for_record: false,
+            cur_gain_l: 0.0,
+            cur_gain_r: 0.0,
         }
     }
 }
@@ -339,6 +341,11 @@ pub enum UndoAction {
         track_id: usize,
         description: String,
     },
+    MoveTrack {
+        from: usize,
+        to: usize,
+        description: String,
+    },
 }
 
 impl UndoAction {
@@ -348,6 +355,7 @@ impl UndoAction {
             Self::RestoreTrackPlacement { description, .. } => description,
             Self::RestoreDeletedTrack { description, .. } => description,
             Self::RemoveAddedTrack { description, .. } => description,
+            Self::MoveTrack { description, .. } => description,
         }
     }
 }
@@ -544,6 +552,56 @@ impl Project {
         ))
     }
 
+    /// Repeat the visible (cropped) clip on the **same track** immediately after it (Undoable).
+    /// Applies a tiny 1.5 ms splice fade so repeated riffs never click at the seam.
+    pub fn repeat_track_clip(&mut self, index: usize) -> Option<String> {
+        let track = self.tracks.get(index)?;
+        if track.is_empty() {
+            return None;
+        }
+        let name = track.name.clone();
+        let orig_start = track.start_frame;
+        let ts = track.trim_start.min(track.samples.len());
+        let te = track.effective_trim_end().min(track.samples.len());
+        if te <= ts {
+            return None;
+        }
+
+        let slice_l = track.samples[ts..te].to_vec();
+        let slice_r = track
+            .right_samples
+            .as_ref()
+            .map(|r| r[ts.min(r.len())..te.min(r.len())].to_vec());
+
+        // Helper to stitch two copies with a 1.5 ms (72-sample) anti-click boundary fade
+        let stitch = |src: &[f32]| -> Vec<f32> {
+            let len = src.len();
+            let fade = 72usize.min(len / 4);
+            let mut out = Vec::with_capacity(len * 2);
+            out.extend_from_slice(src);
+            out.extend_from_slice(src);
+            for i in 0..fade {
+                let g = i as f32 / fade as f32;
+                // Gentle fade-out at end of first copy, fade-in at start of second copy
+                out[len - 1 - i] *= g;
+                out[len + i] *= g;
+            }
+            out
+        };
+
+        let doubled_l = stitch(&slice_l);
+        let doubled_r = slice_r.as_deref().map(stitch);
+
+        self.push_audio_undo(index, "repeat");
+        self.tracks[index].set_stereo_audio(orig_start, doubled_l, doubled_r);
+        self.dirty = true;
+
+        let new_secs = self.tracks[index].duration_seconds();
+        Some(format!(
+            "Repeated \"{name}\" on the same track (now {new_secs:.1}s)"
+        ))
+    }
+
     /// Convert the 1-indexed bar loop range `(loop_start_bar .. loop_end_bar)` into 48 kHz frames.
     pub fn loop_frame_range(&self) -> (usize, usize) {
         let frames_per_bar = (Metronome::frames_per_beat(self.bpm) * 4.0).round() as usize;
@@ -601,6 +659,32 @@ impl Project {
             }
         }
         Some(format!("Removed \"{name}\" (click Undo to bring it back)"))
+    }
+
+    /// Move a track from `from` to `to` vertically on the timeline (Undoable).
+    /// Keeps `active_track` following whichever track was previously armed.
+    pub fn move_track(&mut self, from: usize, to: usize) -> Option<String> {
+        let len = self.tracks.len();
+        if from >= len || to >= len || from == to {
+            return None;
+        }
+        let active_id = self.tracks[self.active_track].id;
+        let track = self.tracks.remove(from);
+        let name = track.name.clone();
+        self.tracks.insert(to, track);
+
+        if let Some(new_active) = self.tracks.iter().position(|t| t.id == active_id) {
+            self.active_track = new_active;
+        }
+
+        let dir = if to < from { "up" } else { "down" };
+        self.push_undo(UndoAction::MoveTrack {
+            from,
+            to,
+            description: format!("move \"{name}\" {dir}"),
+        });
+        self.dirty = true;
+        Some(format!("Moved \"{name}\" {dir}"))
     }
 
     /// Snapshot a track's full audio onto the undo stack before overwriting or clearing it.
@@ -720,6 +804,21 @@ impl Project {
                         if self.active_track >= self.tracks.len() {
                             self.active_track = self.tracks.len() - 1;
                         }
+                    }
+                }
+                Some(format!("Undid {description}"))
+            }
+            UndoAction::MoveTrack {
+                from,
+                to,
+                description,
+            } => {
+                if to < self.tracks.len() && from < self.tracks.len() {
+                    let active_id = self.tracks[self.active_track].id;
+                    let track = self.tracks.remove(to);
+                    self.tracks.insert(from, track);
+                    if let Some(new_active) = self.tracks.iter().position(|t| t.id == active_id) {
+                        self.active_track = new_active;
                     }
                 }
                 Some(format!("Undid {description}"))
@@ -864,5 +963,47 @@ mod tests {
         p.tracks[0].set_stereo_audio(100, vec![0.5; 200], None);
         assert!(p.undo().is_some());
         assert!(p.tracks[0].is_empty());
+    }
+
+    #[test]
+    fn project_move_track_updates_active_track_and_undoes() {
+        let mut p = Project::new();
+        p.add_guitar_track(); // Guitar 3 (index 2)
+        p.active_track = 0; // Guitar 1 armed
+        let id1 = p.tracks[0].id;
+        let id2 = p.tracks[1].id;
+        let id3 = p.tracks[2].id;
+
+        // Drag Guitar 1 (0) to bottom (2)
+        assert!(p.move_track(0, 2).is_some());
+        assert_eq!(p.tracks[0].id, id2);
+        assert_eq!(p.tracks[1].id, id3);
+        assert_eq!(p.tracks[2].id, id1);
+        assert_eq!(p.active_track, 2); // armed Rec track followed Guitar 1!
+
+        // Undo puts Guitar 1 back at 0 and restores active_track = 0
+        assert!(p.undo().is_some());
+        assert_eq!(p.tracks[0].id, id1);
+        assert_eq!(p.active_track, 0);
+    }
+
+    #[test]
+    fn project_repeat_track_clip_doubles_visible_audio_and_undoes() {
+        let mut p = Project::new();
+        p.tracks[0].set_stereo_audio(1000, vec![0.5; 48_000], None); // 1.0s
+        // Crop to middle 0.5s (24,000 samples) before repeating
+        p.tracks[0].trim_start = 12_000;
+        p.tracks[0].trim_end = Some(36_000);
+
+        assert!(p.repeat_track_clip(0).is_some());
+        assert_eq!(p.tracks.len(), 2); // still on the same track!
+        assert_eq!(p.tracks[0].start_frame, 1000);
+        assert_eq!(p.tracks[0].visible_len(), 48_000); // 24,000 * 2
+
+        // Undo restores original 48,000-sample clip with its exact crop bounds
+        assert!(p.undo().is_some());
+        assert_eq!(p.tracks[0].samples.len(), 48_000);
+        assert_eq!(p.tracks[0].trim_start, 12_000);
+        assert_eq!(p.tracks[0].trim_end, Some(36_000));
     }
 }

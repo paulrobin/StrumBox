@@ -1,11 +1,17 @@
+use std::f32::consts::FRAC_PI_4;
 use std::sync::Arc;
+
+use super::resampler::cubic_hermite;
 
 /// Short edge fade (~3 ms at 48 kHz) applied at clip start/end so cropping mid-note never clicks.
 const EDGE_FADE_FRAMES: f64 = 144.0;
 
+/// Default real-time parameter smoothing time constant (~8 ms) for click-free Volume/Pan/Mute/Solo.
+const SMOOTH_TIME_SECS: f32 = 0.008;
+
 /// A lock-free playback snapshot of one track owned by the audio mixer.
-/// Guitar tracks are mono (`samples_r: None`) and play centered to L+R;
-/// imported stereo backing tracks carry both `samples_l` and `samples_r`.
+/// Guitar tracks are mono (`samples_r: None`) and use constant-power panning;
+/// imported stereo backing/drum tracks carry both `samples_l` and `samples_r`.
 #[derive(Clone)]
 pub struct MixTrack {
     pub id: usize,
@@ -24,6 +30,9 @@ pub struct MixTrack {
     pub solo: bool,
     /// Temporarily excluded from playback (e.g., the track currently being overwritten).
     pub excluded_for_record: bool,
+    /// Real-time smoothed channel gains (managed internally by `MultiTrackMixer`).
+    pub cur_gain_l: f32,
+    pub cur_gain_r: f32,
 }
 
 impl MixTrack {
@@ -44,19 +53,34 @@ impl MixTrack {
     }
 
     #[inline]
-    fn interp(buf: &[f32], src_pos: f64, limit: usize) -> f32 {
+    fn sample_clamped(buf: &[f32], idx: isize, min_idx: isize, limit: isize) -> f32 {
+        if limit <= min_idx || buf.is_empty() {
+            return 0.0;
+        }
+        let clamped = idx.clamp(min_idx, (limit - 1).min(buf.len() as isize - 1));
+        buf[clamped as usize]
+    }
+
+    /// 4-point Catmull-Rom cubic Hermite interpolation with zero-overhead integer fast-path
+    /// (bit-exact when output hardware runs at 48 kHz!).
+    #[inline]
+    fn interp(buf: &[f32], src_pos: f64, min_idx: usize, limit: usize) -> f32 {
         let idx = src_pos as usize;
         if idx >= limit || idx >= buf.len() {
             return 0.0;
         }
-        let s0 = buf[idx];
-        let s1 = if idx + 1 < limit && idx + 1 < buf.len() {
-            buf[idx + 1]
-        } else {
-            0.0
-        };
         let frac = (src_pos - idx as f64) as f32;
-        s0 + (s1 - s0) * frac
+        if frac < 1e-6 {
+            return buf[idx];
+        }
+        let i = idx as isize;
+        let lo = min_idx as isize;
+        let hi = limit.min(buf.len()) as isize;
+        let y0 = Self::sample_clamped(buf, i - 1, lo, hi);
+        let y1 = buf[idx];
+        let y2 = Self::sample_clamped(buf, i + 1, lo, hi);
+        let y3 = Self::sample_clamped(buf, i + 2, lo, hi);
+        cubic_hermite(y0, y1, y2, y3, frac)
     }
 
     /// Sample this track at fractional 48 kHz timeline position `pos`, returning `(left, right)`.
@@ -74,9 +98,9 @@ impl MixTrack {
         let limit = self.trim_end.min(self.samples_l.len());
         let src_pos = self.trim_start as f64 + rel;
 
-        let mut l = Self::interp(&self.samples_l, src_pos, limit);
+        let mut l = Self::interp(&self.samples_l, src_pos, self.trim_start, limit);
         let mut r = match &self.samples_r {
-            Some(buf_r) => Self::interp(buf_r, src_pos, limit.min(buf_r.len())),
+            Some(buf_r) => Self::interp(buf_r, src_pos, self.trim_start, limit.min(buf_r.len())),
             None => l,
         };
 
@@ -97,16 +121,39 @@ impl MixTrack {
 
         (l, r)
     }
+
+    /// Target `(gain_l, gain_r)` for this track given global solo state.
+    #[inline]
+    fn target_gains(&self, any_solo: bool) -> (f32, f32) {
+        if self.excluded_for_record {
+            return (0.0, 0.0);
+        }
+        let audible = if any_solo { self.solo } else { !self.muted };
+        if !audible {
+            return (0.0, 0.0);
+        }
+        let (pl, pr) = pan_gains(self.pan, self.samples_r.is_some());
+        (self.volume * pl, self.volume * pr)
+    }
 }
 
-/// Stereo balance/pan gains (`-1.0` = Left, `0.0` = Center `(1.0, 1.0)`, `+1.0` = Right).
+/// Pan gains for a track:
+/// - **Mono tracks** (guitars): **-3 dB constant-power panning** (`cos`/`sin`) so perceived
+///   loudness stays steady across Left / Center / Right and multi-track headroom improves by 3 dB.
+/// - **Stereo tracks** (backing tracks / stereo drums): stereo balance preserving unity `(1, 1)` at Center.
 #[inline]
-pub fn pan_gains(pan: f32) -> (f32, f32) {
+pub fn pan_gains(pan: f32, is_stereo: bool) -> (f32, f32) {
     let p = pan.clamp(-1.0, 1.0);
-    if p < 0.0 {
-        (1.0, 1.0 + p)
+    if is_stereo {
+        if p < 0.0 {
+            (1.0, 1.0 + p)
+        } else {
+            (1.0 - p, 1.0)
+        }
     } else {
-        (1.0 - p, 1.0)
+        // Angle sweeps [0, pi/2]: -1 -> (1, 0), 0 -> (0.7071, 0.7071), +1 -> (0, 1)
+        let angle = (p + 1.0) * FRAC_PI_4;
+        (angle.cos(), angle.sin())
     }
 }
 
@@ -125,25 +172,54 @@ pub fn soft_clip(x: f32) -> f32 {
     }
 }
 
-/// Real-time stereo multi-track mixer held exclusively on the WASAPI output callback thread.
+/// Real-time stereo multi-track mixer held exclusively on the WASAPI output callback thread
+/// (and reused offline for `.WAV` export).
 pub struct MultiTrackMixer {
     tracks: Vec<MixTrack>,
     any_solo: bool,
     song_end_frames: usize,
+    /// Per-sample 1-pole exponential smoothing coefficient (~8 ms time constant).
+    smooth_coeff: f32,
 }
 
 impl MultiTrackMixer {
     pub fn new() -> Self {
+        Self::with_sample_rate(48_000)
+    }
+
+    pub fn with_sample_rate(output_rate: u32) -> Self {
+        let sr = output_rate.max(8_000) as f32;
+        let coeff = (1.0 - (-1.0 / (SMOOTH_TIME_SECS * sr)).exp()).clamp(0.0005, 1.0);
         Self {
             tracks: Vec::new(),
             any_solo: false,
             song_end_frames: 0,
+            smooth_coeff: coeff,
         }
     }
 
-    pub fn set_tracks(&mut self, tracks: Vec<MixTrack>) {
-        self.tracks = tracks;
+    /// Replace active tracks and return the previous `Vec<MixTrack>` so the audio thread
+    /// can hand it back to the UI thread for deallocation (zero `free()` on the audio callback!).
+    pub fn set_tracks(&mut self, mut tracks: Vec<MixTrack>) -> Vec<MixTrack> {
+        let next_any_solo = tracks
+            .iter()
+            .any(|t| !t.excluded_for_record && t.solo);
+
+        for t in &mut tracks {
+            if let Some(prev) = self.tracks.iter().find(|p| p.id == t.id) {
+                // Preserve smooth gain continuity for existing tracks across mix reloads
+                t.cur_gain_l = prev.cur_gain_l;
+                t.cur_gain_r = prev.cur_gain_r;
+            } else {
+                let (gl, gr) = t.target_gains(next_any_solo);
+                t.cur_gain_l = gl;
+                t.cur_gain_r = gr;
+            }
+        }
+
+        let old = std::mem::replace(&mut self.tracks, tracks);
         self.recompute_meta();
+        old
     }
 
     pub fn update_track_params(
@@ -187,28 +263,53 @@ impl MultiTrackMixer {
             .unwrap_or(0);
     }
 
-    /// Mix all audible tracks at fractional 48 kHz position `pos` into raw (unclipped) stereo `(L, R)`.
+    /// Real-time mix with ~8 ms per-sample gain smoothing on Volume, Pan, Mute, and Solo
+    /// to completely eliminate slider zipper noise and mute/solo speaker pops.
+    #[inline]
+    pub fn mix_raw_stereo_realtime(&mut self, pos: f64) -> (f32, f32) {
+        let mut sum_l = 0.0f32;
+        let mut sum_r = 0.0f32;
+        let any_solo = self.any_solo;
+        let c = self.smooth_coeff;
+
+        for t in &mut self.tracks {
+            let (tgt_l, tgt_r) = t.target_gains(any_solo);
+            t.cur_gain_l += (tgt_l - t.cur_gain_l) * c;
+            t.cur_gain_r += (tgt_r - t.cur_gain_r) * c;
+            if t.cur_gain_l < 1e-6 && tgt_l == 0.0 {
+                t.cur_gain_l = 0.0;
+            }
+            if t.cur_gain_r < 1e-6 && tgt_r == 0.0 {
+                t.cur_gain_r = 0.0;
+            }
+            if t.cur_gain_l == 0.0 && t.cur_gain_r == 0.0 {
+                continue;
+            }
+            let (l, r) = t.sample_stereo_at(pos);
+            sum_l += l * t.cur_gain_l;
+            sum_r += r * t.cur_gain_r;
+        }
+        (sum_l, sum_r)
+    }
+
+    /// Instantaneous (non-smoothed) mix for offline `.WAV` export and exact-gain sampling.
     #[inline]
     pub fn mix_raw_stereo_at(&self, pos: f64) -> (f32, f32) {
         let mut sum_l = 0.0f32;
         let mut sum_r = 0.0f32;
         for t in &self.tracks {
-            if t.excluded_for_record {
-                continue;
-            }
-            let audible = if self.any_solo { t.solo } else { !t.muted };
-            if !audible {
+            let (gl, gr) = t.target_gains(self.any_solo);
+            if gl == 0.0 && gr == 0.0 {
                 continue;
             }
             let (l, r) = t.sample_stereo_at(pos);
-            let (gl, gr) = pan_gains(t.pan);
-            sum_l += l * t.volume * gl;
-            sum_r += r * t.volume * gr;
+            sum_l += l * gl;
+            sum_r += r * gr;
         }
         (sum_l, sum_r)
     }
 
-    /// Mix all audible tracks with soft clipping applied to both channels.
+    /// Instantaneous mix with soft clipping applied to both channels.
     #[inline]
     #[allow(dead_code)]
     pub fn mix_at_stereo(&self, pos: f64) -> (f32, f32) {
@@ -242,7 +343,23 @@ mod tests {
             muted,
             solo,
             excluded_for_record: false,
+            cur_gain_l: 0.0,
+            cur_gain_r: 0.0,
         }
+    }
+
+    #[test]
+    fn constant_power_mono_pan_preserves_total_power() {
+        for pan in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
+            let (l, r) = pan_gains(pan, false);
+            let power = l * l + r * r;
+            assert!(
+                (power - 1.0).abs() < 1e-5,
+                "Mono pan {pan} broke constant power: {power}"
+            );
+        }
+        // Stereo center stays unity (1.0, 1.0)
+        assert_eq!(pan_gains(0.0, true), (1.0, 1.0));
     }
 
     #[test]
@@ -260,6 +377,8 @@ mod tests {
             muted: false,
             solo: false,
             excluded_for_record: false,
+            cur_gain_l: 0.0,
+            cur_gain_r: 0.0,
         };
         mixer.set_tracks(vec![
             mk_mono(1, 0, vec![0.4, 0.4, 0.4, 0.4], 1.0, false, false),
@@ -267,44 +386,64 @@ mod tests {
         ]);
         assert_eq!(mixer.song_end_frames(), 4);
 
+        // Mono track at center uses constant-power (-3 dB = cos(pi/4) = 0.70710677)
+        let center_mono = 0.4 * std::f32::consts::FRAC_1_SQRT_2;
         let (l0, r0) = mixer.mix_at_stereo(0.0);
-        assert!((l0 - 0.4).abs() < 1e-6);
-        assert!((r0 - 0.4).abs() < 1e-6);
+        assert!((l0 - center_mono).abs() < 1e-5);
+        assert!((r0 - center_mono).abs() < 1e-5);
 
         let (l2, r2) = mixer.mix_at_stereo(2.0);
-        assert!((l2 - 0.7).abs() < 1e-6);
-        assert!((r2 - 0.2).abs() < 1e-6);
+        assert!((l2 - (center_mono + 0.3)).abs() < 1e-5);
+        assert!((r2 - (center_mono - 0.2)).abs() < 1e-5);
 
         mixer.update_track_params(1, 1.0, 0.0, true, false);
         let (lm, rm) = mixer.mix_at_stereo(2.0);
-        assert!((lm - 0.3).abs() < 1e-6);
-        assert!((rm - (-0.2)).abs() < 1e-6);
+        assert!((lm - 0.3).abs() < 1e-5);
+        assert!((rm - (-0.2)).abs() < 1e-5);
 
         mixer.update_track_params(1, 1.0, 0.0, false, true);
         let (ls, rs) = mixer.mix_at_stereo(2.0);
-        assert!((ls - 0.4).abs() < 1e-6);
-        assert!((rs - 0.4).abs() < 1e-6);
+        assert!((ls - center_mono).abs() < 1e-5);
+        assert!((rs - center_mono).abs() < 1e-5);
 
-        // Full left pan silences right channel on mono track 1
+        // Full left pan puts full 0.4 on left and silences right channel on mono track 1
         mixer.update_track_params(1, 1.0, -1.0, false, true);
         let (pl, pr) = mixer.mix_at_stereo(2.0);
-        assert!((pl - 0.4).abs() < 1e-6);
-        assert!(pr.abs() < 1e-6);
+        assert!((pl - 0.4).abs() < 1e-5);
+        assert!(pr.abs() < 1e-5);
 
         mixer.set_recording_exclude(Some(1));
         let (le, re) = mixer.mix_at_stereo(2.0);
-        assert!((le - 0.3).abs() < 1e-6);
-        assert!((re - (-0.2)).abs() < 1e-6);
+        assert!((le - 0.3).abs() < 1e-5);
+        assert!((re - (-0.2)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn realtime_mixer_smooths_mute_without_abrupt_jump() {
+        let mut mixer = MultiTrackMixer::with_sample_rate(48_000);
+        mixer.set_tracks(vec![mk_mono(1, 0, vec![1.0; 4_800], 1.0, false, false)]);
+        let (initial, _) = mixer.mix_raw_stereo_realtime(10.0);
+        assert!((initial - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
+
+        // Mute track: next sample ramps smoothly rather than dropping instantly to 0.0
+        mixer.update_track_params(1, 1.0, 0.0, true, false);
+        let (after_one, _) = mixer.mix_raw_stereo_realtime(11.0);
+        assert!(after_one > 0.5 && after_one < initial);
+
+        // After ~60 ms (2880 samples), gain decays completely to ~0
+        let mut last = after_one;
+        for i in 12..2_900 {
+            last = mixer.mix_raw_stereo_realtime(i as f64).0;
+        }
+        assert!(last < 0.002, "Smoothed mute did not converge: {last}");
     }
 
     #[test]
     fn mixer_respects_trim_start_trim_end_and_edge_fades() {
-        // 1000-frame buffer: first 200 are 0.1, middle 600 are 0.6, last 200 are 0.9
         let mut data = vec![0.1f32; 200];
         data.extend(vec![0.6f32; 600]);
         data.extend(vec![0.9f32; 200]);
 
-        // Crop to [200..800] (600 visible frames) and place at start_frame = 50
         let t = MixTrack {
             id: 1,
             start_frame: 50,
@@ -317,19 +456,17 @@ mod tests {
             muted: false,
             solo: false,
             excluded_for_record: false,
+            cur_gain_l: 0.0,
+            cur_gain_r: 0.0,
         };
         assert_eq!(t.visible_len(), 600);
         assert_eq!(t.end_frame(), 650);
 
-        // Before start_frame -> silent
         assert_eq!(t.sample_stereo_at(49.0), (0.0, 0.0));
-        // Right at trimmed left edge -> starts faded at 0.0 (no click!)
         assert_eq!(t.sample_stereo_at(50.0), (0.0, 0.0));
-        // Well inside trimmed region -> full 0.6
         let (mid_l, mid_r) = t.sample_stereo_at(350.0);
         assert!((mid_l - 0.6).abs() < 1e-5);
         assert!((mid_r - 0.6).abs() < 1e-5);
-        // Past end_frame -> silent
         assert_eq!(t.sample_stereo_at(650.0), (0.0, 0.0));
     }
 

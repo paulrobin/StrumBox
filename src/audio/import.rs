@@ -11,7 +11,7 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
-use super::resampler::{LinearResampler, INTERNAL_SAMPLE_RATE};
+use super::resampler::{resample_windowed_sinc, INTERNAL_SAMPLE_RATE};
 
 /// Decoded and resampled 48 kHz audio ready to drop onto a StrumBox backing track lane.
 pub struct ImportedAudio {
@@ -148,26 +148,14 @@ fn decode_from_source(
         return Err("Audio file contained no samples.".into());
     }
 
-    // Resample to 48,000 Hz internal project rate so playback pitch and timing match guitar tracks.
+    // Resample with studio-quality 32-tap Blackman-windowed sinc so 44.1 kHz MP3/WAV tracks stay crisp.
     let (left, right) = if source_rate == INTERNAL_SAMPLE_RATE {
         (raw_left, if is_stereo { Some(raw_right) } else { None })
     } else {
-        let est_len = ((raw_left.len() as u64 * INTERNAL_SAMPLE_RATE as u64)
-            / source_rate.max(1) as u64) as usize
-            + 16;
-
-        let mut resamp_l = LinearResampler::new(source_rate, INTERNAL_SAMPLE_RATE);
-        let mut out_l = Vec::with_capacity(est_len);
-        for &s in &raw_left {
-            resamp_l.push_sample(s, |y| out_l.push(y));
-        }
+        let mut out_l = resample_windowed_sinc(&raw_left, source_rate, INTERNAL_SAMPLE_RATE);
 
         let out_r = if is_stereo {
-            let mut resamp_r = LinearResampler::new(source_rate, INTERNAL_SAMPLE_RATE);
-            let mut r_vec = Vec::with_capacity(est_len);
-            for &s in &raw_right {
-                resamp_r.push_sample(s, |y| r_vec.push(y));
-            }
+            let mut r_vec = resample_windowed_sinc(&raw_right, source_rate, INTERNAL_SAMPLE_RATE);
             // Keep L and R lengths identical.
             let min_len = out_l.len().min(r_vec.len());
             out_l.truncate(min_len);
