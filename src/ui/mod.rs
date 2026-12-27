@@ -10,12 +10,13 @@ use std::time::Duration;
 
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, StrokeKind};
 
+use crate::audio::calibrate::{self, CALIB_TOTAL_FRAMES};
 use crate::audio::drums::{render_pattern_to_stereo, DrumVoice};
 use crate::audio::import::{decode_audio_file, ImportedAudio};
 use crate::audio::metronome::Metronome;
 use crate::audio::resampler::{InputChannelMode, INTERNAL_SAMPLE_RATE};
 use crate::audio::AudioEngine;
-use crate::project::{Project, MIN_CLIP_FRAMES};
+use crate::project::{palette_color, Clip, Project, MIN_CLIP_FRAMES, SECTION_PRESETS};
 use crate::storage::{
     default_songs_dir, export_mix_wav, load_project_sb, save_snapshot_sb, ExportSummary,
     SaveSnapshot,
@@ -25,7 +26,7 @@ use crate::updater::{self, UpdateInfo};
 use drums::DrumDrawerState;
 use meter::LevelMeterState;
 use tuner::TunerUiState;
-use waveform::{ClipDragKind, TimelineScale};
+use waveform::{ClipDragKind, MarkerAction, TimelineScale};
 
 const TRACK_STRIP_WIDTH: f32 = 18.0;
 const TRACK_HEADER_WIDTH: f32 = 290.0;
@@ -47,17 +48,21 @@ enum PendingAction {
     OpenSong,
 }
 
-/// Active interactive drag gesture for moving or cropping a clip on the timeline.
+/// Active interactive drag gesture for moving, cropping, or fading one clip on the timeline.
 struct ClipDragState {
     track_idx: usize,
     track_id: usize,
+    clip_id: usize,
     kind: ClipDragKind,
     anchor_x: f32,
     lane_width: f32,
     frozen_visible_frames: usize,
+    orig_clips: Vec<Clip>,
     orig_start_frame: usize,
     orig_trim_start: usize,
     orig_trim_end: Option<usize>,
+    orig_fade_in: usize,
+    orig_fade_out: usize,
     guide_frame: Option<usize>,
 }
 
@@ -70,6 +75,13 @@ pub struct StrumBoxApp {
     status_notice: Option<String>,
     mix_dirty: bool,
     show_sync_window: bool,
+    /// Active 3-second Auto-Sync latency calibration capture state.
+    calibrating: bool,
+    calib_samples: Vec<f32>,
+    calib_feedback: Option<(bool, String)>,
+    /// Pop-up dialog to add a Song Section Marker at a chosen bar (`Some(bar)` when open).
+    marker_dialog_bar: Option<usize>,
+    marker_custom_label: String,
     /// Frame where the current recording take began (used to rewind nicely on Stop).
     record_start_frame: usize,
     /// True once a recording take has actually started (past any count-in).
@@ -89,6 +101,8 @@ pub struct StrumBoxApp {
     tuner: TunerUiState,
     /// Horizontal timeline zoom multiplier (`1.0` = fit all, up to `8.0` zoomed in).
     timeline_zoom: f32,
+    /// Cached screen rect of the right-hand waveform timeline area (for mouse-wheel zoom capture).
+    timeline_viewport_rect: Option<egui::Rect>,
     /// True when Dark Mode studio theme is active.
     dark_mode: bool,
     /// Non-blocking boot-up check for a newer GitHub Release.
@@ -139,6 +153,11 @@ impl StrumBoxApp {
             status_notice,
             mix_dirty: false,
             show_sync_window: false,
+            calibrating: false,
+            calib_samples: Vec::new(),
+            calib_feedback: None,
+            marker_dialog_bar: None,
+            marker_custom_label: String::new(),
             record_start_frame: 0,
             recording_in_progress: false,
             worker: None,
@@ -149,6 +168,7 @@ impl StrumBoxApp {
             drum_drawer,
             tuner: TunerUiState::new(),
             timeline_zoom: 1.0,
+            timeline_viewport_rect: None,
             dark_mode: true,
             update_check_rx: Some(updater::spawn_update_check()),
             available_update: None,
@@ -236,9 +256,8 @@ impl StrumBoxApp {
     }
 
     fn current_playhead(&self) -> usize {
-        if self.audio.is_recording() {
-            let track = self.project.active_track();
-            track.start_frame + track.samples.len()
+        if self.audio.is_recording() && !self.calibrating {
+            self.project.active_recording_playhead()
         } else {
             self.audio.playhead_frames()
         }
@@ -265,7 +284,7 @@ impl StrumBoxApp {
         }
     }
 
-    /// Update or finalize an active clip Move / TrimLeft / TrimRight drag gesture.
+    /// Update or finalize an active clip Move / TrimLeft / TrimRight / FadeIn / FadeOut drag gesture.
     fn update_clip_drag(&mut self, ctx: &egui::Context) {
         let Some(mut drag) = self.clip_drag.take() else {
             return;
@@ -275,6 +294,7 @@ impl StrumBoxApp {
         let pointer_x =
             ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()).map(|p| p.x));
         let shift_held = ctx.input(|i| i.modifiers.shift);
+        let alt_held = ctx.input(|i| i.modifiers.alt);
         let do_snap = self.project.snap_to_beat ^ shift_held;
         let bpm = self.project.bpm;
 
@@ -287,73 +307,151 @@ impl StrumBoxApp {
                     ((delta_px / drag.lane_width.max(1.0)) * drag.frozen_visible_frames as f32)
                         .round() as i64;
 
-                let track = &mut self.project.tracks[drag.track_idx];
-                let total_len = track.samples.len();
-                let min_len = MIN_CLIP_FRAMES.min(total_len);
-                let orig_end = drag.orig_trim_end.unwrap_or(total_len).min(total_len);
+                // Collect magnetic snap edges from all other clips on the same track
+                let neighbor_edges: Vec<(usize, usize)> = self.project.tracks[drag.track_idx]
+                    .clips
+                    .iter()
+                    .filter(|c| c.id != drag.clip_id && !c.is_empty())
+                    .map(|c| (c.start_frame, c.end_frame()))
+                    .collect();
+                let magnet_frames =
+                    ((10.0 / drag.lane_width.max(1.0)) * drag.frozen_visible_frames as f32)
+                        .round() as usize;
 
-                match drag.kind {
-                    ClipDragKind::Move => {
-                        let raw_start =
-                            (drag.orig_start_frame as i64 + delta_frames).max(0) as usize;
-                        let new_start = if do_snap {
-                            Self::snap_frame(raw_start, bpm, 1.0)
-                        } else {
-                            raw_start
-                        };
-                        track.start_frame = new_start;
-                        drag.guide_frame = Some(new_start);
-                    }
-                    ClipDragKind::TrimLeft => {
-                        let max_trim_start = orig_end.saturating_sub(min_len);
-                        if delta_frames < 0
-                            && drag.orig_start_frame == 0
-                            && drag.orig_trim_start > 0
-                        {
-                            let new_trim =
-                                (drag.orig_trim_start as i64 + delta_frames).max(0) as usize;
-                            track.trim_start = new_trim.min(max_trim_start);
-                            track.start_frame = 0;
-                            drag.guide_frame = Some(0);
-                        } else {
-                            let raw_left =
+                if let Some(clip) = self.project.tracks[drag.track_idx].clip_by_id_mut(drag.clip_id)
+                {
+                    let total_len = clip.samples.len();
+                    let min_len = MIN_CLIP_FRAMES.min(total_len);
+                    let orig_end = drag.orig_trim_end.unwrap_or(total_len).min(total_len);
+
+                    match drag.kind {
+                        ClipDragKind::Move => {
+                            let raw_start =
                                 (drag.orig_start_frame as i64 + delta_frames).max(0) as usize;
-                            let target_left = if do_snap {
-                                Self::snap_frame(raw_left, bpm, 2.0)
+                            let mut new_start = if do_snap {
+                                Self::snap_frame(raw_start, bpm, 1.0)
                             } else {
-                                raw_left
+                                raw_start
                             };
-                            let mut applied = target_left as i64 - drag.orig_start_frame as i64;
-                            let min_delta =
-                                -(drag.orig_trim_start.min(drag.orig_start_frame) as i64);
-                            let max_delta =
-                                (max_trim_start as i64) - (drag.orig_trim_start as i64);
-                            applied = applied.clamp(min_delta, max_delta);
+                            let mut guide = new_start;
 
-                            track.trim_start = (drag.orig_trim_start as i64 + applied) as usize;
-                            track.start_frame = (drag.orig_start_frame as i64 + applied) as usize;
-                            drag.guide_frame = Some(track.start_frame);
+                            // Magnetic clip-edge snapping (works even in Free mode; hold Alt to bypass)
+                            if !alt_held && magnet_frames > 0 {
+                                let vis_len = clip.visible_len();
+                                let mut best_dist = magnet_frames + 1;
+                                let mut snapped_start = new_start;
+                                let mut snapped_guide = guide;
+
+                                // Snap left edge to Bar 1 (0)
+                                if raw_start <= magnet_frames && raw_start < best_dist {
+                                    best_dist = raw_start;
+                                    snapped_start = 0;
+                                    snapped_guide = 0;
+                                }
+
+                                for &(n_start, n_end) in &neighbor_edges {
+                                    // Snap dragged clip's LEFT edge flush to neighbor's RIGHT edge
+                                    let d_left = raw_start.abs_diff(n_end);
+                                    if d_left < best_dist {
+                                        best_dist = d_left;
+                                        snapped_start = n_end;
+                                        snapped_guide = n_end;
+                                    }
+                                    // Snap dragged clip's RIGHT edge flush to neighbor's LEFT edge
+                                    if n_start >= vis_len {
+                                        let target_s = n_start - vis_len;
+                                        let d_right = raw_start.abs_diff(target_s);
+                                        if d_right < best_dist {
+                                            best_dist = d_right;
+                                            snapped_start = target_s;
+                                            snapped_guide = n_start;
+                                        }
+                                    }
+                                }
+
+                                if best_dist <= magnet_frames {
+                                    new_start = snapped_start;
+                                    guide = snapped_guide;
+                                }
+                            }
+
+                            clip.start_frame = new_start;
+                            drag.guide_frame = Some(guide);
                         }
-                    }
-                    ClipDragKind::TrimRight => {
-                        let orig_vis_len = orig_end.saturating_sub(drag.orig_trim_start);
-                        let orig_right_timeline = drag.orig_start_frame + orig_vis_len;
-                        let raw_right =
-                            (orig_right_timeline as i64 + delta_frames).max(0) as usize;
-                        let target_right = if do_snap {
-                            Self::snap_frame(raw_right, bpm, 2.0)
-                        } else {
-                            raw_right
-                        };
-                        let new_vis_len = target_right.saturating_sub(drag.orig_start_frame);
-                        let new_trim_end = (drag.orig_trim_start + new_vis_len)
-                            .clamp(drag.orig_trim_start + min_len, total_len);
-                        track.trim_end = if new_trim_end >= total_len {
-                            None
-                        } else {
-                            Some(new_trim_end)
-                        };
-                        drag.guide_frame = Some(track.end_frame());
+                        ClipDragKind::TrimLeft => {
+                            let max_trim_start = orig_end.saturating_sub(min_len);
+                            if delta_frames < 0
+                                && drag.orig_start_frame == 0
+                                && drag.orig_trim_start > 0
+                            {
+                                let new_trim =
+                                    (drag.orig_trim_start as i64 + delta_frames).max(0) as usize;
+                                clip.trim_start = new_trim.min(max_trim_start);
+                                clip.start_frame = 0;
+                                drag.guide_frame = Some(0);
+                            } else {
+                                let raw_left =
+                                    (drag.orig_start_frame as i64 + delta_frames).max(0) as usize;
+                                let target_left = if do_snap {
+                                    Self::snap_frame(raw_left, bpm, 2.0)
+                                } else {
+                                    raw_left
+                                };
+                                let mut applied =
+                                    target_left as i64 - drag.orig_start_frame as i64;
+                                let min_delta =
+                                    -(drag.orig_trim_start.min(drag.orig_start_frame) as i64);
+                                let max_delta =
+                                    (max_trim_start as i64) - (drag.orig_trim_start as i64);
+                                applied = applied.clamp(min_delta, max_delta);
+
+                                clip.trim_start = (drag.orig_trim_start as i64 + applied) as usize;
+                                clip.start_frame =
+                                    (drag.orig_start_frame as i64 + applied) as usize;
+                                drag.guide_frame = Some(clip.start_frame);
+                            }
+                            clip.clamp_bounds();
+                        }
+                        ClipDragKind::TrimRight => {
+                            let orig_vis_len = orig_end.saturating_sub(drag.orig_trim_start);
+                            let orig_right_timeline = drag.orig_start_frame + orig_vis_len;
+                            let raw_right =
+                                (orig_right_timeline as i64 + delta_frames).max(0) as usize;
+                            let target_right = if do_snap {
+                                Self::snap_frame(raw_right, bpm, 2.0)
+                            } else {
+                                raw_right
+                            };
+                            let new_vis_len = target_right.saturating_sub(drag.orig_start_frame);
+                            let new_trim_end = (drag.orig_trim_start + new_vis_len)
+                                .clamp(drag.orig_trim_start + min_len, total_len);
+                            clip.trim_end = if new_trim_end >= total_len {
+                                None
+                            } else {
+                                Some(new_trim_end)
+                            };
+                            clip.clamp_bounds();
+                            drag.guide_frame = Some(clip.end_frame());
+                        }
+                        ClipDragKind::FadeIn => {
+                            let vis_len = clip.visible_len();
+                            let max_fi = vis_len.saturating_sub(clip.fade_out_frames / 2);
+                            let new_fi = ((drag.orig_fade_in as i64 + delta_frames).max(0) as usize)
+                                .min(max_fi);
+                            clip.fade_in_frames = if new_fi < 240 { 0 } else { new_fi };
+                            drag.guide_frame = Some(clip.start_frame + clip.fade_in_frames);
+                        }
+                        ClipDragKind::FadeOut => {
+                            let vis_len = clip.visible_len();
+                            let max_fo = vis_len.saturating_sub(clip.fade_in_frames / 2);
+                            // Dragging LEFT increases fade-out length
+                            let new_fo = ((drag.orig_fade_out as i64 - delta_frames).max(0)
+                                as usize)
+                                .min(max_fo);
+                            clip.fade_out_frames = if new_fo < 240 { 0 } else { new_fo };
+                            drag.guide_frame =
+                                Some(clip.end_frame().saturating_sub(clip.fade_out_frames));
+                        }
                     }
                 }
             }
@@ -365,46 +463,96 @@ impl StrumBoxApp {
             && self.project.tracks[drag.track_idx].id == drag.track_id
         {
             let t = &self.project.tracks[drag.track_idx];
-            let changed = t.start_frame != drag.orig_start_frame
-                || t.trim_start != drag.orig_trim_start
-                || t.trim_end != drag.orig_trim_end;
+            if let Some(c) = t.clip_by_id(drag.clip_id) {
+                let changed = c.start_frame != drag.orig_start_frame
+                    || c.trim_start != drag.orig_trim_start
+                    || c.trim_end != drag.orig_trim_end
+                    || c.fade_in_frames != drag.orig_fade_in
+                    || c.fade_out_frames != drag.orig_fade_out;
 
-            if changed {
-                let t_name = t.name.clone();
-                let new_start = t.start_frame;
-                let new_dur = t.duration_seconds();
-                let desc = match drag.kind {
-                    ClipDragKind::Move => format!("move \"{t_name}\""),
-                    ClipDragKind::TrimLeft | ClipDragKind::TrimRight => {
-                        format!("crop \"{t_name}\"")
-                    }
-                };
-                self.project.push_placement_undo(
-                    drag.track_id,
-                    drag.orig_start_frame,
-                    drag.orig_trim_start,
-                    drag.orig_trim_end,
-                    desc,
-                );
-                self.project.dirty = true;
-                self.mix_dirty = true;
-                self.sync_mix_to_audio();
+                if changed {
+                    let t_name = t.name.clone();
+                    let new_start = c.start_frame;
+                    let new_dur = c.duration_seconds();
+                    let new_fi = c.fade_in_frames as f64 / INTERNAL_SAMPLE_RATE as f64;
+                    let new_fo = c.fade_out_frames as f64 / INTERNAL_SAMPLE_RATE as f64;
+                    let desc = match drag.kind {
+                        ClipDragKind::Move => format!("move clip on \"{t_name}\""),
+                        ClipDragKind::TrimLeft | ClipDragKind::TrimRight => {
+                            format!("crop clip on \"{t_name}\"")
+                        }
+                        ClipDragKind::FadeIn => format!("fade-in on \"{t_name}\""),
+                        ClipDragKind::FadeOut => format!("fade-out on \"{t_name}\""),
+                    };
+                    self.project
+                        .push_captured_clips_undo(drag.track_id, drag.orig_clips, desc);
+                    self.project.dirty = true;
+                    self.mix_dirty = true;
+                    self.sync_mix_to_audio();
 
-                self.status_notice = Some(match drag.kind {
-                    ClipDragKind::Move => format!(
-                        "Moved \"{t_name}\" to {}",
-                        self.format_bar_beat(new_start)
-                    ),
-                    ClipDragKind::TrimLeft | ClipDragKind::TrimRight => {
-                        format!("Cropped \"{t_name}\" (now {new_dur:.1}s)")
-                    }
-                });
+                    self.status_notice = Some(match drag.kind {
+                        ClipDragKind::Move => format!(
+                            "Moved clip on \"{t_name}\" to {}",
+                            self.format_bar_beat(new_start)
+                        ),
+                        ClipDragKind::TrimLeft | ClipDragKind::TrimRight => {
+                            format!("Cropped clip on \"{t_name}\" (now {new_dur:.1}s)")
+                        }
+                        ClipDragKind::FadeIn => {
+                            format!("Set Fade-In on \"{t_name}\" to {new_fi:.2}s")
+                        }
+                        ClipDragKind::FadeOut => {
+                            format!("Set Fade-Out on \"{t_name}\" to {new_fo:.2}s")
+                        }
+                    });
+                }
             }
         }
     }
 
+    fn trigger_split_at_playhead(&mut self) {
+        if self.audio.is_recording()
+            || self.audio.is_counting_in()
+            || self.calibrating
+            || self.is_worker_busy()
+        {
+            return;
+        }
+        let ph = self.audio.playhead_frames();
+        self.stop_all();
+
+        // Try selected clip's track first, then active track, then any track with a clip under playhead
+        let mut candidate_indices = Vec::new();
+        if let Some((tid, _)) = self.project.selected_clip {
+            if let Some(idx) = self.project.tracks.iter().position(|t| t.id == tid) {
+                candidate_indices.push(idx);
+            }
+        }
+        if !candidate_indices.contains(&self.project.active_track) {
+            candidate_indices.push(self.project.active_track);
+        }
+        for i in 0..self.project.tracks.len() {
+            if !candidate_indices.contains(&i) {
+                candidate_indices.push(i);
+            }
+        }
+
+        for idx in candidate_indices {
+            if let Some(msg) = self.project.split_track_at_frame(idx, ph) {
+                self.mix_dirty = true;
+                self.sync_mix_to_audio();
+                self.status_notice = Some(msg);
+                return;
+            }
+        }
+        self.status_notice = Some(
+            "Move the red playhead over the middle of a clip, then click Split (or press S)!"
+                .into(),
+        );
+    }
+
     fn start_recording(&mut self) {
-        if self.is_worker_busy() {
+        if self.is_worker_busy() || self.calibrating {
             return;
         }
         if self.audio.is_input_muted() {
@@ -423,7 +571,7 @@ impl StrumBoxApp {
         }
         self.record_start_frame = start_frame;
 
-        self.project.push_audio_undo(active_idx, "recording");
+        self.project.push_track_clips_undo(active_idx, "recording");
 
         let target_id = self.project.tracks[active_idx].id;
         let target_name = self.project.tracks[active_idx].name.clone();
@@ -432,11 +580,8 @@ impl StrumBoxApp {
         let apply_sync =
             has_backing || self.project.click_enabled || count_in || self.project.drums.enabled;
 
-        {
-            let t = &mut self.project.tracks[active_idx];
-            t.clear();
-            t.start_frame = start_frame;
-        }
+        self.project
+            .prepare_track_for_recording(active_idx, start_frame);
 
         self.sync_metronome_to_audio();
         self.sync_drums_to_audio();
@@ -473,9 +618,16 @@ impl StrumBoxApp {
 
     fn stop_all(&mut self) {
         let was_counting_in = self.audio.is_counting_in();
-        let was_recording = self.audio.is_recording() || self.recording_in_progress;
+        let was_calibrating = self.calibrating;
+        let was_recording = (self.audio.is_recording() || self.recording_in_progress) && !was_calibrating;
         self.audio.stop_all();
         self.recording_in_progress = false;
+        self.calibrating = false;
+
+        if was_calibrating {
+            self.calib_samples.clear();
+            return;
+        }
 
         if was_counting_in && !was_recording {
             let _ = self.project.undo();
@@ -492,9 +644,9 @@ impl StrumBoxApp {
                 .drain_recorded_samples(&mut self.incoming_scratch);
             if !self.incoming_scratch.is_empty() {
                 self.project
-                    .active_track_mut()
-                    .append_samples(&self.incoming_scratch);
+                    .append_recording_samples(&self.incoming_scratch);
             }
+            self.project.active_track_mut().clamp_all_bounds();
             self.project.dirty = true;
             self.mix_dirty = true;
             self.sync_mix_to_audio();
@@ -1981,6 +2133,37 @@ impl StrumBoxApp {
                         self.project.snap_to_beat = !self.project.snap_to_beat;
                     }
 
+                    // Split Clip at Playhead Button (S key)
+                    let split_btn = egui::Button::new(
+                        RichText::new("Split")
+                            .size(12.0)
+                            .strong()
+                            .color(theme::adaptive(
+                                Color32::from_rgb(0xB4, 0x53, 0x09),
+                                Color32::from_rgb(0xFD, 0xE6, 0x8A),
+                            )),
+                    )
+                    .fill(theme::adaptive(
+                        Color32::from_rgb(0xFE, 0xF3, 0xC7),
+                        Color32::from_rgb(0x45, 0x1A, 0x03),
+                    ))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        theme::adaptive(
+                            Color32::from_rgb(0xFC, 0xD3, 0x4D),
+                            Color32::from_rgb(0xB4, 0x53, 0x09),
+                        ),
+                    ))
+                    .corner_radius(CornerRadius::same(10))
+                    .min_size(egui::vec2(52.0, 32.0));
+                    if ui
+                        .add_enabled(!busy && self.project.has_any_audio(), split_btn)
+                        .on_hover_text("Split the clip under the red playhead into 2 clips (S key)")
+                        .clicked()
+                    {
+                        self.trigger_split_at_playhead();
+                    }
+
                     // Sync Offset Button
                     let sync_btn = egui::Button::new(
                         RichText::new(format!("Sync {}ms", self.project.sync_offset_ms))
@@ -2015,25 +2198,137 @@ impl StrumBoxApp {
             return;
         }
         let mut open = self.show_sync_window;
+        let can_calibrate = !self.audio.is_recording()
+            && !self.audio.is_counting_in()
+            && !self.is_worker_busy()
+            && !self.calibrating
+            && !self.audio.is_input_muted()
+            && !self.audio.is_output_muted();
+
         egui::Window::new("Overdub Sync Offset")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(340.0)
+            .default_width(370.0)
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(
-                        "Because your Focusrite input and PC speakers run separately over WASAPI, StrumBox nudges each new take earlier by this amount so your guitar lines up tightly with the click and earlier tracks.",
+                        "Because your Focusrite input and PC speakers run separately over WASAPI, StrumBox nudges each new take earlier by this amount so your guitar lines up tightly with earlier tracks.",
                     )
                     .size(12.5)
                     .color(theme::text_secondary()),
                 );
                 ui.add_space(10.0);
 
+                // 3-Second Auto-Sync Calibration Wizard Card
+                egui::Frame::new()
+                    .fill(theme::subtle_bg())
+                    .stroke(Stroke::new(1.0_f32, theme::border_color()))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Auto-Sync Calibration Wizard (3 sec)")
+                                .size(13.0)
+                                .strong()
+                                .color(theme::text_primary()),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Turn your speakers up a little (or hold headphones near your guitar pickup / mic), stay quiet, and click Start — StrumBox will play 3 test clicks and measure the exact delay automatically.",
+                            )
+                            .size(11.5)
+                            .color(theme::text_muted()),
+                        );
+                        ui.add_space(8.0);
+
+                        if self.calibrating {
+                            let prog = (self.calib_samples.len() as f32
+                                / CALIB_TOTAL_FRAMES as f32)
+                                .clamp(0.0, 1.0);
+                            ui.add(
+                                egui::ProgressBar::new(prog)
+                                    .text("Listening for 3 test clicks... stay quiet!")
+                                    .animate(true),
+                            );
+                            ui.add_space(4.0);
+                            if ui.button("Cancel").clicked() {
+                                self.stop_all();
+                                self.calib_feedback =
+                                    Some((false, "Calibration cancelled.".into()));
+                            }
+                        } else {
+                            let cal_btn = egui::Button::new(
+                                RichText::new("Start 3-Second Auto-Calibrate")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(theme::PLAY_GREEN)
+                            .corner_radius(CornerRadius::same(9))
+                            .min_size(egui::vec2(210.0, 30.0));
+                            if ui
+                                .add_enabled(can_calibrate, cal_btn)
+                                .on_hover_text(
+                                    "Unmute both Guitar Input and Speakers before calibrating",
+                                )
+                                .clicked()
+                            {
+                                self.calib_samples.clear();
+                                self.calib_feedback = None;
+                                match self.audio.start_calibration() {
+                                    Ok(()) => {
+                                        self.calibrating = true;
+                                    }
+                                    Err(e) => {
+                                        self.calib_feedback = Some((false, e));
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some((ok, msg)) = &self.calib_feedback {
+                            ui.add_space(6.0);
+                            let (bg, fg) = if *ok {
+                                (
+                                    theme::adaptive(
+                                        Color32::from_rgb(0xD1, 0xFA, 0xE5),
+                                        Color32::from_rgb(0x06, 0x4E, 0x3B),
+                                    ),
+                                    theme::adaptive(
+                                        Color32::from_rgb(0x04, 0x78, 0x57),
+                                        Color32::from_rgb(0x6E, 0xE7, 0xB7),
+                                    ),
+                                )
+                            } else {
+                                (
+                                    theme::adaptive(
+                                        Color32::from_rgb(0xFE, 0xF3, 0xC7),
+                                        Color32::from_rgb(0x45, 0x1A, 0x03),
+                                    ),
+                                    theme::adaptive(
+                                        Color32::from_rgb(0xB4, 0x53, 0x09),
+                                        Color32::from_rgb(0xFD, 0xE6, 0x8A),
+                                    ),
+                                )
+                            };
+                            egui::Frame::new()
+                                .fill(bg)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(msg).size(11.5).strong().color(fg));
+                                });
+                        }
+                    });
+
+                ui.add_space(10.0);
+
                 let prev_sync = self.project.sync_offset_ms;
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Nudge earlier:")
+                        RichText::new("Manual nudge:")
                             .size(13.0)
                             .strong()
                             .color(theme::text_primary()),
@@ -2052,7 +2347,7 @@ impl StrumBoxApp {
                     RichText::new(
                         "Tip: If Track 2 sounds slightly late compared to Track 1 or the click, turn this up (e.g. 45-65 ms). If it sounds early, turn it down.",
                     )
-                    .size(12.0)
+                    .size(11.5)
                     .color(theme::text_muted()),
                 );
 
@@ -2070,7 +2365,110 @@ impl StrumBoxApp {
                 });
             });
         if !open {
+            if self.calibrating {
+                self.stop_all();
+            }
             self.show_sync_window = false;
+        }
+    }
+
+    fn show_section_marker_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut bar) = self.marker_dialog_bar else {
+            return;
+        };
+        let mut open = true;
+        let mut chosen: Option<(usize, String, usize)> = None;
+
+        egui::Window::new("Add Song Section Marker")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -20.0))
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Place at:")
+                            .size(13.0)
+                            .strong()
+                            .color(theme::text_primary()),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut bar)
+                            .range(1..=128)
+                            .speed(0.1)
+                            .prefix("Bar "),
+                    );
+                });
+                self.marker_dialog_bar = Some(bar);
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Quick presets:")
+                        .size(12.0)
+                        .color(theme::text_muted()),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for &(label, col_idx) in &SECTION_PRESETS {
+                        let col = palette_color(col_idx);
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(12.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(col.accent)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(egui::vec2(68.0, 28.0));
+                        if ui.add(btn).clicked() {
+                            chosen = Some((bar, label.to_string(), col_idx));
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Or custom:")
+                            .size(12.0)
+                            .color(theme::text_muted()),
+                    );
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.marker_custom_label)
+                            .desired_width(140.0)
+                            .hint_text("e.g. Breakdown"),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let custom_trimmed = self.marker_custom_label.trim().to_string();
+                    if (ui
+                        .add_enabled(
+                            !custom_trimmed.is_empty(),
+                            egui::Button::new(
+                                RichText::new("Add")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(theme::SKY_BLUE)
+                            .corner_radius(CornerRadius::same(7)),
+                        )
+                        .clicked()
+                        || enter)
+                        && !custom_trimmed.is_empty()
+                    {
+                        chosen = Some((bar, custom_trimmed, self.project.sections.len()));
+                    }
+                });
+            });
+
+        if let Some((b, label, col_idx)) = chosen {
+            let msg = self.project.add_section_marker(b, label, col_idx);
+            self.status_notice = Some(msg);
+            self.marker_custom_label.clear();
+            self.marker_dialog_bar = None;
+        } else if !open {
+            self.marker_dialog_bar = None;
         }
     }
 
@@ -2368,8 +2766,11 @@ impl StrumBoxApp {
     }
 
     fn show_multitrack_workspace(&mut self, ui: &mut egui::Ui) {
-        let is_recording = self.audio.is_recording();
-        let busy = is_recording || self.audio.is_counting_in() || self.is_worker_busy();
+        let is_recording = self.audio.is_recording() && !self.calibrating;
+        let busy = is_recording
+            || self.audio.is_counting_in()
+            || self.calibrating
+            || self.is_worker_busy();
         let playhead_frames = self.current_playhead();
         let total_frames = self.project.total_frames();
         let loop_range = if self.project.loop_enabled {
@@ -2378,20 +2779,33 @@ impl StrumBoxApp {
             None
         };
         let loop_end_frame = loop_range.map(|(_, e)| e).unwrap_or(0);
-        let max_content = total_frames.max(playhead_frames).max(loop_end_frame);
+        let marker_end_frame = self
+            .project
+            .sections
+            .iter()
+            .map(|s| self.project.bar_to_frame(s.bar + 1))
+            .max()
+            .unwrap_or(0);
+        let max_content = total_frames
+            .max(playhead_frames)
+            .max(loop_end_frame)
+            .max(marker_end_frame);
 
         let scale = if let Some(drag) = &self.clip_drag {
             TimelineScale::from_frozen(self.project.bpm, drag.frozen_visible_frames)
         } else {
-            TimelineScale::compute(self.project.bpm, max_content)
+            TimelineScale::compute(self.project.bpm, max_content, self.timeline_zoom)
         };
         let snap_guide = self.clip_drag.as_ref().and_then(|d| d.guide_frame);
 
         let mut select_track_idx: Option<usize> = None;
+        let mut select_clip_pair: Option<(usize, usize)> = None;
         let mut seek_to_frame: Option<usize> = None;
+        let mut marker_action: Option<MarkerAction> = None;
         let mut delete_track_idx: Option<usize> = None;
         let mut duplicate_track_idx: Option<usize> = None;
         let mut repeat_track_idx: Option<usize> = None;
+        let mut auto_level_idx: Option<usize> = None;
         let mut clear_track_idx: Option<usize> = None;
         let mut reset_trim_idx: Option<usize> = None;
         let mut move_track_req: Option<(usize, usize)> = None;
@@ -2412,34 +2826,41 @@ impl StrumBoxApp {
             .show(ui, |ui| {
                 let available_timeline_viewport =
                     (ui.available_width() - TRACK_HEADER_WIDTH).max(320.0);
-                let zoomed_timeline_width =
-                    (available_timeline_viewport * self.timeline_zoom).max(320.0);
+                let zoomed_timeline_width = if self.timeline_zoom >= 1.0 {
+                    (available_timeline_viewport * self.timeline_zoom).max(320.0)
+                } else {
+                    available_timeline_viewport
+                };
                 let available_h = (ui.available_height() - 54.0).max(160.0);
 
                 // Outer vertical ScrollArea keeps pinned Track Headers (left) and horizontally
-                // scrollable Ruler + Waveforms (right) perfectly aligned row-by-row!
+                // scrollable Markers + Ruler + Waveforms (right) perfectly aligned row-by-row!
                 egui::ScrollArea::vertical()
                     .max_height(available_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         let active_idx = self.project.active_track;
                         let track_count = self.project.tracks.len();
-                        let active_drag_pair =
-                            self.clip_drag.as_ref().map(|d| (d.track_id, d.kind));
+                        let active_drag_info = self
+                            .clip_drag
+                            .as_ref()
+                            .map(|d| (d.track_id, d.clip_id, d.kind));
+                        let selected_clip = self.project.selected_clip;
+                        let current_bar = self.project.frame_to_bar(playhead_frames);
 
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
                             // ==================================================
-                            // LEFT PINNED COLUMN: TRACKS HEADER + TRACK CARDS
+                            // LEFT PINNED COLUMN: SECTIONS + TRACKS HEADER + CARDS
                             // ==================================================
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                                ui.spacing_mut().interact_size.y = 20.0;
+                                ui.spacing_mut().interact_size.y = 16.0;
                                 ui.set_width(TRACK_HEADER_WIDTH);
 
-                                // Top-left TRACKS cell (32 px exact match with ruler, rounded nw corner)
-                                let tracks_hdr = egui::Frame::new()
+                                // Top-left SECTIONS cell (22 px exact match with section markers strip, rounded nw: 15)
+                                let sec_hdr = egui::Frame::new()
                                     .fill(theme::subtle_bg())
                                     .corner_radius(CornerRadius {
                                         nw: 15,
@@ -2447,7 +2868,54 @@ impl StrumBoxApp {
                                         sw: 0,
                                         se: 0,
                                     })
-                                    .inner_margin(egui::Margin::symmetric(10, 6))
+                                    .inner_margin(egui::Margin::symmetric(10, 3))
+                                    .show(ui, |ui| {
+                                        ui.set_width(TRACK_HEADER_WIDTH - 20.0);
+                                        ui.set_height(16.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("SECTIONS")
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(theme::text_muted()),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if Self::paint_action_pill(
+                                                        ui,
+                                                        egui::vec2(48.0, 16.0),
+                                                        "+ Mark",
+                                                        &egui::FontId::proportional(10.0),
+                                                        Color32::WHITE,
+                                                        theme::SKY_BLUE,
+                                                        !busy,
+                                                        "Add an Intro / Verse / Chorus section marker at the current bar",
+                                                    ) {
+                                                        marker_action =
+                                                            Some(MarkerAction::AddAtBar(current_bar));
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                let sec_rect = sec_hdr.response.rect;
+                                ui.painter().line_segment(
+                                    [sec_rect.right_top(), sec_rect.right_bottom()],
+                                    Stroke::new(1.0_f32, theme::border_color()),
+                                );
+                                ui.painter().line_segment(
+                                    [sec_rect.left_bottom(), sec_rect.right_bottom()],
+                                    Stroke::new(1.0_f32, theme::light_border()),
+                                );
+
+                                ui.spacing_mut().interact_size.y = 20.0;
+
+                                // TRACKS cell (30 px exact match with bar ruler)
+                                let tracks_hdr = egui::Frame::new()
+                                    .fill(theme::subtle_bg())
+                                    .corner_radius(CornerRadius::ZERO)
+                                    .inner_margin(egui::Margin::symmetric(10, 5))
                                     .show(ui, |ui| {
                                         ui.set_width(TRACK_HEADER_WIDTH - 20.0);
                                         ui.set_height(20.0);
@@ -2730,14 +3198,21 @@ impl StrumBoxApp {
                                                         ui.set_width(left_col_w);
                                                         ui.spacing_mut().item_spacing.y = 6.0;
 
-                                                        // Row 1: Track Name (+ Full badge if cropped)
+                                                        // Row 1: Track Name (+ Auto-Level 'Lvl' & 'Full' badges when applicable)
                                                         ui.horizontal(|ui| {
                                                             ui.spacing_mut().item_spacing.x = 4.0;
-                                                            let name_w = if track.is_trimmed() {
-                                                                (left_col_w - 42.0).max(110.0)
-                                                            } else {
-                                                                (left_col_w - 6.0).max(140.0)
-                                                            };
+                                                            let has_audio = !track.is_empty();
+                                                            let has_trim = track.is_trimmed();
+                                                            let extra_w =
+                                                                if has_audio { 30.0 } else { 0.0 }
+                                                                    + if has_trim {
+                                                                        32.0
+                                                                    } else {
+                                                                        0.0
+                                                                    };
+                                                            let name_w =
+                                                                (left_col_w - 6.0 - extra_w)
+                                                                    .max(96.0);
                                                             let name_resp = ui.add(
                                                                 egui::TextEdit::singleline(
                                                                     &mut track.name,
@@ -2749,37 +3224,64 @@ impl StrumBoxApp {
                                                                 any_edit = true;
                                                             }
 
-                                                            if track.is_trimmed() {
-                                                                let full_btn = egui::Button::new(
-                                                                    RichText::new("Full")
-                                                                        .size(10.5)
-                                                                        .strong()
-                                                                        .color(theme::adaptive(
-                                                                            Color32::from_rgb(
-                                                                                0x03, 0x69, 0xA1,
-                                                                            ),
-                                                                            Color32::from_rgb(
-                                                                                0x7D, 0xD3, 0xFC,
-                                                                            ),
-                                                                        )),
-                                                                )
-                                                                .fill(theme::adaptive(
-                                                                    Color32::from_rgb(
-                                                                        0xE0, 0xF2, 0xFE,
+                                                            if has_audio {
+                                                                if Self::paint_action_pill(
+                                                                    ui,
+                                                                    egui::vec2(26.0, 19.0),
+                                                                    "Lvl",
+                                                                    &egui::FontId::proportional(
+                                                                        10.0,
                                                                     ),
-                                                                    Color32::from_rgb(
-                                                                        0x0C, 0x4A, 0x6E,
+                                                                    theme::adaptive(
+                                                                        Color32::from_rgb(
+                                                                            0x5B, 0x21, 0xB6,
+                                                                        ),
+                                                                        Color32::from_rgb(
+                                                                            0xC4, 0xB5, 0xFD,
+                                                                        ),
                                                                     ),
-                                                                ))
-                                                                .corner_radius(CornerRadius::same(6))
-                                                                .min_size(egui::vec2(30.0, 20.0));
-                                                                if ui
-                                                                    .add_enabled(!busy, full_btn)
-                                                                    .on_hover_text(
-                                                                        "Reset crop to full clip",
-                                                                    )
-                                                                    .clicked()
-                                                                {
+                                                                    theme::adaptive(
+                                                                        Color32::from_rgb(
+                                                                            0xED, 0xE9, 0xFE,
+                                                                        ),
+                                                                        Color32::from_rgb(
+                                                                            0x2E, 0x10, 0x65,
+                                                                        ),
+                                                                    ),
+                                                                    !busy,
+                                                                    "Auto-Level: cleanly boost a quiet guitar track to -3 dB (Undoable)",
+                                                                ) {
+                                                                    auto_level_idx = Some(idx);
+                                                                }
+                                                            }
+
+                                                            if has_trim {
+                                                                if Self::paint_action_pill(
+                                                                    ui,
+                                                                    egui::vec2(28.0, 19.0),
+                                                                    "Full",
+                                                                    &egui::FontId::proportional(
+                                                                        10.0,
+                                                                    ),
+                                                                    theme::adaptive(
+                                                                        Color32::from_rgb(
+                                                                            0x03, 0x69, 0xA1,
+                                                                        ),
+                                                                        Color32::from_rgb(
+                                                                            0x7D, 0xD3, 0xFC,
+                                                                        ),
+                                                                    ),
+                                                                    theme::adaptive(
+                                                                        Color32::from_rgb(
+                                                                            0xE0, 0xF2, 0xFE,
+                                                                        ),
+                                                                        Color32::from_rgb(
+                                                                            0x0C, 0x4A, 0x6E,
+                                                                        ),
+                                                                    ),
+                                                                    !busy,
+                                                                    "Reset crop to full clip",
+                                                                ) {
                                                                     reset_trim_idx = Some(idx);
                                                                 }
                                                             }
@@ -3287,16 +3789,27 @@ impl StrumBoxApp {
                             });
 
                             // ==================================================
-                            // RIGHT SCROLLABLE COLUMN: RULER + ZOOMED WAVEFORMS
+                            // RIGHT SCROLLABLE COLUMN: SECTIONS + RULER + LANES
                             // ==================================================
-                            egui::ScrollArea::horizontal()
+                            let h_scroll_out = egui::ScrollArea::horizontal()
                                 .id_salt("timeline_h_scroll")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
-                                        // Shared Top Bar Ruler (32 px)
+                                        // Song Section Markers Strip (22 px)
+                                        if let Some(ma) = waveform::show_section_markers_bar(
+                                            ui,
+                                            zoomed_timeline_width,
+                                            scale,
+                                            &self.project.sections,
+                                            !busy && self.clip_drag.is_none(),
+                                        ) {
+                                            marker_action = Some(ma);
+                                        }
+
+                                        // Shared Top Bar Ruler (30 px)
                                         if let Some(frame) = waveform::show_timeline_ruler(
                                             ui,
                                             zoomed_timeline_width,
@@ -3310,15 +3823,29 @@ impl StrumBoxApp {
                                             seek_to_frame = Some(frame);
                                         }
 
-                                        // Stacked Waveform Lanes (104 px each)
+                                        // Stacked Multi-Clip Waveform Lanes (104 px each)
                                         for idx in 0..track_count {
                                             let is_active = idx == active_idx;
                                             let is_recording_this = is_recording && is_active;
                                             let is_audible = audibilities[idx];
                                             let track = &self.project.tracks[idx];
-                                            let this_drag_kind = active_drag_pair.and_then(
-                                                |(id, k)| if id == track.id { Some(k) } else { None },
+                                            let this_drag = active_drag_info.and_then(
+                                                |(tid, cid, k)| {
+                                                    if tid == track.id {
+                                                        Some((cid, k))
+                                                    } else {
+                                                        None
+                                                    }
+                                                },
                                             );
+                                            let this_selected_clip =
+                                                selected_clip.and_then(|(tid, cid)| {
+                                                    if tid == track.id {
+                                                        Some(cid)
+                                                    } else {
+                                                        None
+                                                    }
+                                                });
 
                                             let lane_action = waveform::show_track_lane(
                                                 ui,
@@ -3331,12 +3858,18 @@ impl StrumBoxApp {
                                                 is_audible,
                                                 !busy,
                                                 idx + 1 == track_count,
-                                                this_drag_kind,
+                                                this_selected_clip,
+                                                this_drag,
                                                 snap_guide,
                                                 loop_range,
                                             );
                                             if lane_action.select_track && !busy {
                                                 select_track_idx = Some(idx);
+                                            }
+                                            if let Some(cid) = lane_action.select_clip {
+                                                if !busy {
+                                                    select_clip_pair = Some((track.id, cid));
+                                                }
                                             }
                                             if let Some(ds) = lane_action.drag_started {
                                                 if !busy {
@@ -3346,6 +3879,7 @@ impl StrumBoxApp {
                                         }
                                     });
                                 });
+                            self.timeline_viewport_rect = Some(h_scroll_out.inner_rect);
                         });
                     });
             });
@@ -3521,19 +4055,18 @@ impl StrumBoxApp {
                         );
                         if ui
                             .add_enabled(
-                                self.timeline_zoom > 1.01,
+                                self.timeline_zoom > 0.26,
                                 egui::Button::new(RichText::new("-").size(13.0).strong())
                                     .fill(theme::subtle_bg())
                                     .corner_radius(CornerRadius::same(6))
                                     .min_size(egui::vec2(24.0, 24.0)),
                             )
-                            .on_hover_text("Zoom out timeline (Ctrl + Mouse Wheel)")
+                            .on_hover_text("Zoom out (-5% down to 25% to view more bars)")
                             .clicked()
                         {
-                            self.timeline_zoom = (self.timeline_zoom / 1.5).max(1.0);
-                            if self.timeline_zoom < 1.15 {
-                                self.timeline_zoom = 1.0;
-                            }
+                            let next = (((self.timeline_zoom - 0.05) * 20.0).round() / 20.0)
+                                .clamp(0.25, 8.0);
+                            self.timeline_zoom = next;
                         }
 
                         if ui
@@ -3565,10 +4098,12 @@ impl StrumBoxApp {
                                     .corner_radius(CornerRadius::same(6))
                                     .min_size(egui::vec2(24.0, 24.0)),
                             )
-                            .on_hover_text("Zoom in timeline for easy cropping (Ctrl + Mouse Wheel)")
+                            .on_hover_text("Zoom in (+5% up to 800%)")
                             .clicked()
                         {
-                            self.timeline_zoom = (self.timeline_zoom * 1.5).min(8.0);
+                            let next = (((self.timeline_zoom + 0.05) * 20.0).round() / 20.0)
+                                .clamp(0.25, 8.0);
+                            self.timeline_zoom = next;
                         }
                     });
                 });
@@ -3628,7 +4163,7 @@ impl StrumBoxApp {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new("←/→ = Skip Bar  •  ↑ = Start  •  Ctrl+S = Save  •  Ctrl+Z = Undo")
+                    RichText::new("S = Split  •  ←/→ = Skip Bar  •  ↑ = Start  •  Ctrl+S = Save  •  Ctrl+Z = Undo")
                         .size(11.5)
                         .color(theme::text_muted()),
                 );
@@ -3642,28 +4177,57 @@ impl StrumBoxApp {
         for (id, vol, pan, muted, solo) in mix_updates {
             self.audio.update_track_mix(id, vol, pan, muted, solo);
         }
+        if let Some(pair) = select_clip_pair {
+            self.project.selected_clip = Some(pair);
+        }
         if let Some((idx, ds)) = start_drag {
             if let Some(t) = self.project.tracks.get(idx) {
-                self.clip_drag = Some(ClipDragState {
-                    track_idx: idx,
-                    track_id: t.id,
-                    kind: ds.kind,
-                    anchor_x: ds.pointer_x,
-                    lane_width: ds.lane_width,
-                    frozen_visible_frames: scale.visible_frames,
-                    orig_start_frame: t.start_frame,
-                    orig_trim_start: t.trim_start,
-                    orig_trim_end: t.trim_end,
-                    guide_frame: Some(match ds.kind {
-                        ClipDragKind::TrimRight => t.end_frame(),
-                        _ => t.start_frame,
-                    }),
-                });
+                if let Some(c) = t.clip_by_id(ds.clip_id) {
+                    self.clip_drag = Some(ClipDragState {
+                        track_idx: idx,
+                        track_id: t.id,
+                        clip_id: c.id,
+                        kind: ds.kind,
+                        anchor_x: ds.pointer_x,
+                        lane_width: ds.lane_width,
+                        frozen_visible_frames: scale.visible_frames,
+                        orig_clips: t.clips.clone(),
+                        orig_start_frame: c.start_frame,
+                        orig_trim_start: c.trim_start,
+                        orig_trim_end: c.trim_end,
+                        orig_fade_in: c.fade_in_frames,
+                        orig_fade_out: c.fade_out_frames,
+                        guide_frame: Some(match ds.kind {
+                            ClipDragKind::TrimRight => c.end_frame(),
+                            ClipDragKind::FadeIn => c.start_frame + c.fade_in_frames,
+                            ClipDragKind::FadeOut => {
+                                c.end_frame().saturating_sub(c.fade_out_frames)
+                            }
+                            _ => c.start_frame,
+                        }),
+                    });
+                }
             }
         }
         if let Some(idx) = select_track_idx {
             if idx < self.project.tracks.len() && !self.project.tracks[idx].is_backing {
                 self.project.active_track = idx;
+            }
+        }
+        if let Some(ma) = marker_action {
+            match ma {
+                MarkerAction::JumpToBar(bar) => {
+                    let frame = self.project.bar_to_frame(bar);
+                    self.audio.seek_playback(frame);
+                }
+                MarkerAction::Remove(id) => {
+                    if let Some(msg) = self.project.remove_section_marker(id) {
+                        self.status_notice = Some(msg);
+                    }
+                }
+                MarkerAction::AddAtBar(bar) => {
+                    self.marker_dialog_bar = Some(bar.max(1));
+                }
             }
         }
         if let Some(frame) = seek_to_frame {
@@ -3690,30 +4254,28 @@ impl StrumBoxApp {
                 self.status_notice = Some(msg);
             }
         }
+        if let Some(idx) = auto_level_idx {
+            self.stop_all();
+            if let Some(msg) = self.project.auto_level_track(idx) {
+                self.mix_dirty = true;
+                self.sync_mix_to_audio();
+                self.status_notice = Some(msg);
+            }
+        }
         if let Some(idx) = reset_trim_idx {
             if let Some(t) = self.project.tracks.get(idx) {
-                let id = t.id;
-                let prev_s = t.start_frame;
-                let prev_ts = t.trim_start;
-                let prev_te = t.trim_end;
                 let name = t.name.clone();
-                self.project.push_placement_undo(
-                    id,
-                    prev_s,
-                    prev_ts,
-                    prev_te,
-                    format!("reset crop on \"{name}\""),
-                );
-                self.project.tracks[idx].reset_trim();
+                self.project.push_track_clips_undo(idx, "reset crop");
+                self.project.tracks[idx].reset_all_trims();
                 self.project.dirty = true;
                 self.mix_dirty = true;
                 self.sync_mix_to_audio();
-                self.status_notice = Some(format!("Restored full clip on \"{name}\""));
+                self.status_notice = Some(format!("Restored full clips on \"{name}\""));
             }
         }
         if let Some(idx) = clear_track_idx {
             self.stop_all();
-            self.project.push_audio_undo(idx, "clear");
+            self.project.push_track_clips_undo(idx, "clear");
             let name = self.project.tracks[idx].name.clone();
             self.project.tracks[idx].clear();
             self.project.dirty = true;
@@ -3758,7 +4320,39 @@ impl eframe::App for StrumBoxApp {
             }
         }
 
-        if self.audio.is_recording() {
+        if self.calibrating {
+            self.incoming_scratch.clear();
+            self.audio
+                .drain_recorded_samples(&mut self.incoming_scratch);
+            if !self.incoming_scratch.is_empty() {
+                self.calib_samples.extend_from_slice(&self.incoming_scratch);
+            }
+            if !self.audio.is_calibrating() {
+                // Sequence finished on the output stream — drain any final samples & analyze!
+                self.incoming_scratch.clear();
+                self.audio
+                    .drain_recorded_samples(&mut self.incoming_scratch);
+                self.calib_samples.extend_from_slice(&self.incoming_scratch);
+                self.calibrating = false;
+
+                match calibrate::detect_roundtrip_latency_ms(&self.calib_samples) {
+                    Ok(res) => {
+                        self.project.sync_offset_ms = res.latency_ms;
+                        self.project.dirty = true;
+                        let msg = format!(
+                            "Measured {} ms ({}/3 clicks matched, ±{} ms) — Sync updated!",
+                            res.latency_ms, res.pings_detected, res.spread_ms
+                        );
+                        self.calib_feedback = Some((true, msg.clone()));
+                        self.status_notice = Some(msg);
+                    }
+                    Err(err) => {
+                        self.calib_feedback = Some((false, err));
+                    }
+                }
+                self.calib_samples.clear();
+            }
+        } else if self.audio.is_recording() {
             if !self.recording_in_progress {
                 self.recording_in_progress = true;
                 let name = self.project.active_track().name.clone();
@@ -3769,27 +4363,45 @@ impl eframe::App for StrumBoxApp {
                 .drain_recorded_samples(&mut self.incoming_scratch);
             if !self.incoming_scratch.is_empty() {
                 self.project
-                    .active_track_mut()
-                    .append_samples(&self.incoming_scratch);
+                    .append_recording_samples(&self.incoming_scratch);
                 self.project.dirty = true;
                 self.mix_dirty = true;
             }
         }
 
-        // 3. Ctrl + Mouse Wheel smooth timeline zoom
-        let zoom_delta = ctx.input(|i| {
-            if i.modifiers.ctrl {
-                i.raw_scroll_delta.y
-            } else {
-                0.0
-            }
-        });
-        if zoom_delta.abs() > 0.5 && self.clip_drag.is_none() {
-            let factor = if zoom_delta > 0.0 { 1.18 } else { 1.0 / 1.18 };
-            self.timeline_zoom = (self.timeline_zoom * factor).clamp(1.0, 8.0);
-            if self.timeline_zoom < 1.04 {
-                self.timeline_zoom = 1.0;
-            }
+        // 3. Mouse wheel timeline zoom at exact 5% intervals (captures plain wheel over the
+        //    waveform timeline or Ctrl+Wheel anywhere, without vertically scrolling tracks)
+        let popup_open = self.show_sync_window
+            || self.marker_dialog_bar.is_some()
+            || self.pending_confirm.is_some()
+            || self.tuner.open;
+        let pointer_over_timeline = !popup_open
+            && self.timeline_viewport_rect.map_or(false, |r| {
+                ctx.input(|i| i.pointer.hover_pos().map_or(false, |p| r.contains(p)))
+            });
+
+        let mut wheel_dir = 0.0_f32;
+        if self.clip_drag.is_none() {
+            ctx.input_mut(|i| {
+                let ctrl = i.modifiers.ctrl || i.modifiers.command;
+                let shift = i.modifiers.shift;
+                let z = i.zoom_delta();
+                if (z - 1.0).abs() > 1e-3 {
+                    wheel_dir = if z > 1.0 { 1.0 } else { -1.0 };
+                } else if (ctrl || (pointer_over_timeline && !shift))
+                    && i.raw_scroll_delta.y.abs() > 0.5
+                {
+                    wheel_dir = if i.raw_scroll_delta.y > 0.0 { 1.0 } else { -1.0 };
+                    // Consume vertical scroll so the track list doesn't scroll while zooming!
+                    i.raw_scroll_delta.y = 0.0;
+                    i.smooth_scroll_delta.y = 0.0;
+                }
+            });
+        }
+        if wheel_dir != 0.0 {
+            let next =
+                (((self.timeline_zoom + wheel_dir * 0.05) * 20.0).round() / 20.0).clamp(0.25, 8.0);
+            self.timeline_zoom = next;
         }
 
         // 4. Keyboard shortcuts (ignored while typing inside a track name box)
@@ -3841,6 +4453,22 @@ impl eframe::App for StrumBoxApp {
                         next
                     };
                     self.audio.seek_playback(target);
+                }
+
+                if ctx.input(|i| !i.modifiers.command && i.key_pressed(egui::Key::S)) {
+                    self.trigger_split_at_playhead();
+                }
+                if ctx.input(|i| {
+                    i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)
+                }) {
+                    if let Some((tid, cid)) = self.project.selected_clip {
+                        self.stop_all();
+                        if let Some(msg) = self.project.delete_clip(tid, cid) {
+                            self.mix_dirty = true;
+                            self.sync_mix_to_audio();
+                            self.status_notice = Some(msg);
+                        }
+                    }
                 }
 
                 if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z))
@@ -3941,6 +4569,7 @@ impl eframe::App for StrumBoxApp {
             self.audio.play_reference_tone(ref_hz);
         }
         self.show_sync_offset_window(ctx);
+        self.show_section_marker_dialog(ctx);
         self.show_unsaved_confirm_modal(ctx);
         self.show_countin_overlay(ctx);
 

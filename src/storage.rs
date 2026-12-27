@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
@@ -10,10 +12,10 @@ use crate::audio::drums::{render_pattern_to_stereo, DrumPattern};
 use crate::audio::metronome::Metronome;
 use crate::audio::mixer::{soft_clip, MixTrack, MultiTrackMixer};
 use crate::audio::resampler::INTERNAL_SAMPLE_RATE;
-use crate::project::{Project, Track};
+use crate::project::{Clip, Project, SectionMarker, Track};
 
 const PROJECT_JSON_ENTRY: &str = "project.json";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
 fn default_loop_start() -> usize {
     1
@@ -39,8 +41,26 @@ struct ProjectManifest {
     loop_start_bar: usize,
     #[serde(default = "default_loop_end")]
     loop_end_bar: usize,
+    #[serde(default)]
+    sections: Vec<SectionMarker>,
     active_track: usize,
     tracks: Vec<TrackManifest>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ClipManifest {
+    #[serde(default)]
+    id: usize,
+    start_frame: usize,
+    #[serde(default)]
+    trim_start: usize,
+    #[serde(default)]
+    trim_end: Option<usize>,
+    #[serde(default)]
+    fade_in_frames: usize,
+    #[serde(default)]
+    fade_out_frames: usize,
+    audio_file: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -49,6 +69,8 @@ struct TrackManifest {
     name: String,
     color_index: usize,
     is_backing: bool,
+    /// Legacy v1 single-clip fields (kept for 100% backwards compatibility with older `.sb` files).
+    #[serde(default)]
     start_frame: usize,
     #[serde(default)]
     trim_start: usize,
@@ -59,8 +81,11 @@ struct TrackManifest {
     pan: f32,
     muted: bool,
     solo: bool,
-    /// Path inside the `.sb` ZIP archive (e.g. `"tracks/track_1.wav"`), or `None` if empty.
+    #[serde(default)]
     audio_file: Option<String>,
+    /// v2 multi-clip list (each clip references a lossless 32-bit float WAV inside the `.sb` ZIP).
+    #[serde(default)]
+    clips: Vec<ClipManifest>,
 }
 
 /// Snapshot owned by a background save worker so saving never blocks the 60 fps UI.
@@ -74,6 +99,7 @@ pub struct SaveSnapshot {
     pub loop_enabled: bool,
     pub loop_start_bar: usize,
     pub loop_end_bar: usize,
+    pub sections: Vec<SectionMarker>,
     pub active_track: usize,
     pub tracks: Vec<Track>,
 }
@@ -90,6 +116,7 @@ impl SaveSnapshot {
             loop_enabled: project.loop_enabled,
             loop_start_bar: project.loop_start_bar,
             loop_end_bar: project.loop_end_bar,
+            sections: project.sections.clone(),
             active_track: project.active_track,
             tracks: project.tracks.clone(),
         }
@@ -114,8 +141,7 @@ pub fn default_songs_dir() -> PathBuf {
 }
 
 /// Save a StrumBox project snapshot to a self-contained `.sb` file (uncompressed ZIP containing
-/// `project.json` + lossless 32-bit float 48 kHz `.wav` audio per track).
-/// Writes atomically via a `.tmp` sibling file so an existing song is never corrupted mid-save.
+/// `project.json` + deduplicated lossless 32-bit float 48 kHz `.wav` audio).
 pub fn save_snapshot_sb(snapshot: &SaveSnapshot, path: &Path) -> Result<PathBuf, String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -130,34 +156,68 @@ pub fn save_snapshot_sb(snapshot: &SaveSnapshot, path: &Path) -> Result<PathBuf,
     let mut zip = ZipWriter::new(file);
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
+    // Deduplicate shared Arc audio buffers (e.g. from Split or Repeat) so `.sb` files stay small!
+    let mut written_buffers: HashMap<(usize, usize), String> = HashMap::new();
+    let mut next_audio_idx = 1usize;
     let mut track_manifests = Vec::with_capacity(snapshot.tracks.len());
 
     for track in &snapshot.tracks {
-        let audio_file = if track.is_empty() {
-            None
-        } else {
-            let entry_name = format!("tracks/track_{}.wav", track.id);
-            let wav_bytes = encode_track_wav_f32(&track.samples, track.right_samples.as_deref())?;
-            zip.start_file(&entry_name, stored)
-                .map_err(|e| format!("Could not add track to .sb archive: {e}"))?;
-            zip.write_all(&wav_bytes)
-                .map_err(|e| format!("Could not write track audio: {e}"))?;
-            Some(entry_name)
-        };
+        let mut clip_manifests = Vec::with_capacity(track.clips.len());
+
+        for clip in &track.clips {
+            if clip.is_empty() {
+                continue;
+            }
+            let l_ptr = Arc::as_ptr(&clip.samples) as usize;
+            let r_ptr = clip
+                .right_samples
+                .as_ref()
+                .map(|r| Arc::as_ptr(r) as usize)
+                .unwrap_or(0);
+            let key = (l_ptr, r_ptr);
+
+            let entry_name = if let Some(existing) = written_buffers.get(&key) {
+                existing.clone()
+            } else {
+                let name = format!("tracks/audio_{next_audio_idx}.wav");
+                next_audio_idx += 1;
+                let wav_bytes = encode_track_wav_f32(
+                    &clip.samples,
+                    clip.right_samples.as_deref().map(Vec::as_slice),
+                )?;
+                zip.start_file(&name, stored)
+                    .map_err(|e| format!("Could not add audio to .sb archive: {e}"))?;
+                zip.write_all(&wav_bytes)
+                    .map_err(|e| format!("Could not write audio data: {e}"))?;
+                written_buffers.insert(key, name.clone());
+                name
+            };
+
+            clip_manifests.push(ClipManifest {
+                id: clip.id,
+                start_frame: clip.start_frame,
+                trim_start: clip.trim_start,
+                trim_end: clip.trim_end,
+                fade_in_frames: clip.fade_in_frames,
+                fade_out_frames: clip.fade_out_frames,
+                audio_file: entry_name,
+            });
+        }
 
         track_manifests.push(TrackManifest {
             id: track.id,
             name: track.name.clone(),
             color_index: track.color_index,
             is_backing: track.is_backing,
-            start_frame: track.start_frame,
-            trim_start: track.trim_start,
-            trim_end: track.trim_end,
+            start_frame: 0,
+            trim_start: 0,
+            trim_end: None,
             volume: track.volume,
             pan: track.pan,
             muted: track.muted,
             solo: track.solo,
-            audio_file,
+            audio_file: None,
+            clips: clip_manifests,
         });
     }
 
@@ -178,6 +238,7 @@ pub fn save_snapshot_sb(snapshot: &SaveSnapshot, path: &Path) -> Result<PathBuf,
         loop_enabled: snapshot.loop_enabled,
         loop_start_bar: snapshot.loop_start_bar,
         loop_end_bar: snapshot.loop_end_bar,
+        sections: snapshot.sections.clone(),
         active_track: snapshot.active_track,
         tracks: track_manifests,
     };
@@ -192,7 +253,6 @@ pub fn save_snapshot_sb(snapshot: &SaveSnapshot, path: &Path) -> Result<PathBuf,
     zip.finish()
         .map_err(|e| format!("Could not finish .sb archive: {e}"))?;
 
-    // Atomic replace on Windows (remove target if it exists, then rename tmp -> path).
     if path.exists() {
         fs::remove_file(path)
             .map_err(|e| format!("Could not replace existing song file: {e}"))?;
@@ -203,7 +263,7 @@ pub fn save_snapshot_sb(snapshot: &SaveSnapshot, path: &Path) -> Result<PathBuf,
     Ok(path.to_path_buf())
 }
 
-/// Load a self-contained `.sb` song file back into a ready-to-play `Project`.
+/// Load a self-contained `.sb` song file (both v1 single-clip and v2 multi-clip) back into a `Project`.
 pub fn load_project_sb(path: &Path) -> Result<Project, String> {
     let file = File::open(path).map_err(|e| format!("Could not open .sb file: {e}"))?;
     let mut archive = ZipArchive::new(file)
@@ -221,6 +281,33 @@ pub fn load_project_sb(path: &Path) -> Result<Project, String> {
             .map_err(|e| format!("Could not parse project.json: {e}"))?
     };
 
+    // Cache decoded WAVs by archive path so split/repeated clips share one Arc in memory!
+    type DecodedAudio = (Arc<Vec<f32>>, Option<Arc<Vec<f32>>>);
+    let mut audio_cache: HashMap<String, DecodedAudio> = HashMap::new();
+
+    let mut load_wav = |entry_name: &str| -> Result<DecodedAudio, String> {
+        if let Some(cached) = audio_cache.get(entry_name) {
+            return Ok((
+                Arc::clone(&cached.0),
+                cached.1.as_ref().map(Arc::clone),
+            ));
+        }
+        let mut wav_bytes = Vec::new();
+        let mut entry = archive
+            .by_name(entry_name)
+            .map_err(|_| format!("Missing track audio '{entry_name}' inside .sb file."))?;
+        entry
+            .read_to_end(&mut wav_bytes)
+            .map_err(|e| format!("Could not read '{entry_name}': {e}"))?;
+        let (left, right) = decode_track_wav(&wav_bytes)?;
+        let pair = (Arc::new(left), right.map(Arc::new));
+        audio_cache.insert(
+            entry_name.to_string(),
+            (Arc::clone(&pair.0), pair.1.as_ref().map(Arc::clone)),
+        );
+        Ok(pair)
+    };
+
     let mut tracks = Vec::with_capacity(manifest.tracks.len());
     for tm in manifest.tracks {
         let mut track = Track::new(tm.id, tm.name, tm.color_index);
@@ -230,21 +317,33 @@ pub fn load_project_sb(path: &Path) -> Result<Project, String> {
         track.muted = tm.muted;
         track.solo = tm.solo;
 
-        if let Some(audio_entry) = tm.audio_file {
-            let mut wav_bytes = Vec::new();
-            let mut entry = archive
-                .by_name(&audio_entry)
-                .map_err(|_| format!("Missing track audio '{audio_entry}' inside .sb file."))?;
-            entry
-                .read_to_end(&mut wav_bytes)
-                .map_err(|e| format!("Could not read '{audio_entry}': {e}"))?;
-            let (left, right) = decode_track_wav(&wav_bytes)?;
-            track.set_stereo_audio(tm.start_frame, left, right);
-        } else {
-            track.start_frame = tm.start_frame;
+        if !tm.clips.is_empty() {
+            // v2 multi-clip track
+            for cm in tm.clips {
+                let (left, right) = load_wav(&cm.audio_file)?;
+                let mut clip = Clip::new_empty(cm.id, cm.start_frame);
+                clip.samples = left;
+                clip.right_samples = right;
+                clip.trim_start = cm.trim_start;
+                clip.trim_end = cm.trim_end;
+                clip.fade_in_frames = cm.fade_in_frames;
+                clip.fade_out_frames = cm.fade_out_frames;
+                clip.recompute_peaks();
+                clip.clamp_bounds();
+                track.clips.push(clip);
+            }
+        } else if let Some(audio_entry) = tm.audio_file {
+            // v1 backwards-compatible single-clip track
+            let (left, right) = load_wav(&audio_entry)?;
+            let mut clip = Clip::new_empty(0, tm.start_frame);
+            clip.samples = left;
+            clip.right_samples = right;
+            clip.trim_start = tm.trim_start;
+            clip.trim_end = tm.trim_end;
+            clip.recompute_peaks();
+            clip.clamp_bounds();
+            track.clips.push(clip);
         }
-        track.trim_start = tm.trim_start;
-        track.trim_end = tm.trim_end;
 
         tracks.push(track);
     }
@@ -259,14 +358,15 @@ pub fn load_project_sb(path: &Path) -> Result<Project, String> {
         manifest.loop_enabled,
         manifest.loop_start_bar,
         manifest.loop_end_bar,
+        manifest.sections,
         tracks,
         manifest.active_track,
         path.to_path_buf(),
     ))
 }
 
-/// Offline stereo mixdown of all audible tracks (plus live Drum Machine if enabled, excluding
-/// metronome clicks) written to a standard 16-bit 48 kHz stereo `.wav` file with peak protection.
+/// Mix all audible tracks (plus optional live drum machine groove) and export a clean
+/// 16-bit 48 kHz stereo `.WAV` song file with -1.0 dBTP headroom and TPDF dither.
 pub fn export_mix_wav(
     tracks: Vec<MixTrack>,
     live_drums: Option<(DrumPattern, u16)>,
@@ -275,7 +375,10 @@ pub fn export_mix_wav(
     let any_solo = tracks.iter().any(|t| t.solo);
     let mut audible_tracks = tracks
         .iter()
-        .filter(|t| t.visible_len() > 0 && if any_solo { t.solo } else { !t.muted })
+        .filter(|t| {
+            let has_audio = t.clips.iter().any(|c| c.visible_len() > 0);
+            has_audio && if any_solo { t.solo } else { !t.muted }
+        })
         .count();
 
     let mut mixer = MultiTrackMixer::new();
@@ -292,7 +395,6 @@ pub fn export_mix_wav(
     let mut total_frames = mixer.song_end_frames();
     if total_frames == 0 && drums_active {
         if let Some((_, bpm)) = &live_drums {
-            // If exporting a pure drum groove with no guitar tracks yet, render 8 bars cleanly.
             total_frames = (Metronome::frames_per_beat(*bpm) * 4.0 * 8.0).round() as usize;
         }
     }
@@ -309,7 +411,6 @@ pub fn export_mix_wav(
         _ => None,
     };
 
-    // Pass 1: Mix into stereo f32 buffers and measure true peak for clean headroom.
     let mut mix_l = Vec::with_capacity(total_frames);
     let mut mix_r = Vec::with_capacity(total_frames);
     let mut max_peak = 0.0f32;
@@ -325,8 +426,6 @@ pub fn export_mix_wav(
         mix_r.push(r);
     }
 
-    // Target -1.0 dBTP headroom ceiling (~0.89125) so inter-sample peaks never clip on
-    // phones, Bluetooth speakers, or streaming/MP3 encoders.
     const EXPORT_CEILING: f32 = 0.89125;
     let gain = if max_peak > EXPORT_CEILING {
         EXPORT_CEILING / max_peak
@@ -351,17 +450,14 @@ pub fn export_mix_wav(
     let mut writer = hound::WavWriter::create(path, spec)
         .map_err(|e| format!("Could not create .wav export file: {e}"))?;
 
-    // Fast deterministic xorshift64 PRNG for 1-LSB triangular (TPDF) dithering before i16 quantization
     let mut rng_state: u64 = 0x5752_554D_424F_5831;
     let mut next_tpdf = || -> f32 {
         let mut next_u = || -> f32 {
             rng_state ^= rng_state << 13;
             rng_state ^= rng_state >> 7;
             rng_state ^= rng_state << 17;
-            // Uniform in [0.0, 1.0)
             ((rng_state >> 40) as f32) * (1.0 / 16_777_216.0)
         };
-        // Triangular distribution in (-1.0, +1.0) LSB
         next_u() - next_u()
     };
 
@@ -381,6 +477,7 @@ pub fn export_mix_wav(
             .write_sample(q_r)
             .map_err(|e| format!("Error writing exported WAV: {e}"))?;
     }
+
     writer
         .finalize()
         .map_err(|e| format!("Error finalizing exported WAV: {e}"))?;
@@ -401,7 +498,7 @@ fn encode_track_wav_f32(left: &[f32], right: Option<&[f32]>) -> Result<Vec<u8>, 
         sample_format: hound::SampleFormat::Float,
     };
 
-    let mut cursor = Cursor::new(Vec::<u8>::with_capacity(44 + left.len() * channels as usize * 4));
+    let mut cursor = Cursor::new(Vec::new());
     {
         let mut writer = hound::WavWriter::new(&mut cursor, spec)
             .map_err(|e| format!("Could not encode track WAV: {e}"))?;
@@ -410,16 +507,16 @@ fn encode_track_wav_f32(left: &[f32], right: Option<&[f32]>) -> Result<Vec<u8>, 
             for i in 0..len {
                 writer
                     .write_sample(left[i])
-                    .map_err(|e| format!("WAV encode error: {e}"))?;
+                    .map_err(|e| format!("WAV write error: {e}"))?;
                 writer
                     .write_sample(r_buf[i])
-                    .map_err(|e| format!("WAV encode error: {e}"))?;
+                    .map_err(|e| format!("WAV write error: {e}"))?;
             }
         } else {
             for &s in left {
                 writer
                     .write_sample(s)
-                    .map_err(|e| format!("WAV encode error: {e}"))?;
+                    .map_err(|e| format!("WAV write error: {e}"))?;
             }
         }
         writer
@@ -429,11 +526,11 @@ fn encode_track_wav_f32(left: &[f32], right: Option<&[f32]>) -> Result<Vec<u8>, 
     Ok(cursor.into_inner())
 }
 
-fn decode_track_wav(wav_bytes: &[u8]) -> Result<(Vec<f32>, Option<Vec<f32>>), String> {
-    let mut reader = hound::WavReader::new(Cursor::new(wav_bytes))
+fn decode_track_wav(bytes: &[u8]) -> Result<(Vec<f32>, Option<Vec<f32>>), String> {
+    let mut reader = hound::WavReader::new(Cursor::new(bytes))
         .map_err(|e| format!("Could not decode track WAV: {e}"))?;
     let spec = reader.spec();
-    let ch = (spec.channels as usize).max(1);
+    let ch = spec.channels.max(1) as usize;
 
     let interleaved: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader
@@ -475,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn save_and_load_sb_roundtrip_preserves_tracks_and_settings() {
+    fn save_and_load_sb_roundtrip_preserves_multiclips_fades_and_sections() {
         let mut p = Project::new();
         p.name = "Bedroom Rock".into();
         p.bpm = 128;
@@ -486,14 +583,22 @@ mod tests {
         p.drums.kit = crate::audio::drums::DrumKit::Electronic808;
         p.drums.set_bars(2);
         p.drums.volume = 0.66;
+        p.add_section_marker(1, "Intro", 1);
+        p.add_section_marker(5, "Chorus", 0);
 
-        // Track 0: mono guitar starting at frame 500 with non-destructive crop offsets
+        // Track 0: mono guitar split/repeated into 2 clips with trims & fade-in/fade-out
         p.tracks[0].name = "Rhythm Crunch".into();
         p.tracks[0].volume = 0.92;
         p.tracks[0].pan = -0.5;
-        p.tracks[0].set_stereo_audio(500, vec![0.1; 10_000], None);
-        p.tracks[0].trim_start = 1_000;
-        p.tracks[0].trim_end = Some(8_000);
+        let cid = p.alloc_clip_id();
+        let mut clip = Clip::from_stereo_audio(cid, 500, vec![0.1; 20_000], None);
+        clip.trim_start = 1_000;
+        clip.trim_end = Some(15_000);
+        clip.fade_in_frames = 2_400;
+        clip.fade_out_frames = 1_200;
+        p.tracks[0].clips.push(clip);
+        assert!(p.repeat_track_clip(0).is_some()); // 2nd clip sharing Arc!
+
         p.loop_enabled = true;
         p.loop_start_bar = 2;
         p.loop_end_bar = 6;
@@ -509,7 +614,7 @@ mod tests {
         );
         p.tracks[b_idx].volume = 0.65;
 
-        let sb_path = temp_path("roundtrip_test.sb");
+        let sb_path = temp_path("roundtrip_v2_test.sb");
         let snap = SaveSnapshot::from_project(&p);
         save_snapshot_sb(&snap, &sb_path).expect("save .sb should succeed");
 
@@ -524,29 +629,34 @@ mod tests {
         assert_eq!(loaded.drums.kit, crate::audio::drums::DrumKit::Electronic808);
         assert_eq!(loaded.drums.bars, 2);
         assert!((loaded.drums.volume - 0.66).abs() < 1e-5);
+        assert_eq!(loaded.sections.len(), 2);
+        assert_eq!(loaded.sections[0].label, "Intro");
+        assert_eq!(loaded.sections[1].label, "Chorus");
         assert_eq!(loaded.tracks.len(), 3);
 
         assert_eq!(loaded.tracks[0].name, "Rhythm Crunch");
-        assert_eq!(loaded.tracks[0].start_frame, 500);
-        assert_eq!(loaded.tracks[0].trim_start, 1_000);
-        assert_eq!(loaded.tracks[0].trim_end, Some(8_000));
-        assert_eq!(loaded.tracks[0].visible_len(), 7_000);
+        assert_eq!(loaded.tracks[0].clips.len(), 2);
+        assert_eq!(loaded.tracks[0].clips[0].start_frame, 500);
+        assert_eq!(loaded.tracks[0].clips[0].trim_start, 1_000);
+        assert_eq!(loaded.tracks[0].clips[0].trim_end, Some(15_000));
+        assert_eq!(loaded.tracks[0].clips[0].fade_in_frames, 2_400);
+        assert_eq!(loaded.tracks[0].clips[0].fade_out_frames, 1_200);
+        assert_eq!(loaded.tracks[0].clips[0].visible_len(), 14_000);
+        assert_eq!(loaded.tracks[0].clips[1].start_frame, 14_500);
         assert!((loaded.tracks[0].volume - 0.92).abs() < 1e-5);
         assert!((loaded.tracks[0].pan - (-0.5)).abs() < 1e-5);
         assert!(loaded.loop_enabled);
         assert_eq!(loaded.loop_start_bar, 2);
         assert_eq!(loaded.loop_end_bar, 6);
-        assert_eq!(loaded.tracks[0].samples.len(), 10_000);
-        assert!(!loaded.tracks[0].is_stereo());
 
         assert!(loaded.tracks[1].is_empty());
         assert!(loaded.tracks[1].muted);
 
         assert!(loaded.tracks[2].is_backing);
         assert!(loaded.tracks[2].is_stereo());
-        assert_eq!(loaded.tracks[2].samples, vec![0.3, 0.4, 0.5]);
+        assert_eq!(*loaded.tracks[2].clips[0].samples, vec![0.3, 0.4, 0.5]);
         assert_eq!(
-            loaded.tracks[2].right_samples.as_deref(),
+            loaded.tracks[2].clips[0].right_samples.as_deref().map(Vec::as_slice),
             Some(&[-0.3, -0.4, -0.5][..])
         );
     }
@@ -555,10 +665,15 @@ mod tests {
     fn export_mix_wav_writes_valid_stereo_16bit_wav() {
         let mut p = Project::new();
         p.tracks[0].volume = 1.0;
-        p.tracks[0].set_stereo_audio(0, vec![0.5; 4_800], None);
-        // Muted track should NOT affect the exported mix
+        let c0 = p.alloc_clip_id();
+        p.tracks[0]
+            .clips
+            .push(Clip::from_stereo_audio(c0, 0, vec![0.5; 4_800], None));
         p.tracks[1].muted = true;
-        p.tracks[1].set_stereo_audio(0, vec![-0.5; 4_800], None);
+        let c1 = p.alloc_clip_id();
+        p.tracks[1]
+            .clips
+            .push(Clip::from_stereo_audio(c1, 0, vec![-0.5; 4_800], None));
 
         let wav_path = temp_path("export_test.wav");
         let summary = export_mix_wav(p.build_mix_snapshot(), None, &wav_path)
@@ -574,7 +689,6 @@ mod tests {
         assert_eq!(spec.bits_per_sample, 16);
         let samples: Vec<i16> = reader.samples::<i16>().map(|s| s.unwrap()).collect();
         assert_eq!(samples.len(), 4_800 * 2);
-        // Mono 0.5 centered with -3 dB constant-power pan (cos(pi/4)) + 1-LSB TPDF dither -> ~11585
         let expected = (0.5 * std::f32::consts::FRAC_1_SQRT_2 * 32767.0).round() as i16;
         assert!((samples[0] - expected).abs() <= 2);
         assert!((samples[1] - expected).abs() <= 2);

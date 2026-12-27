@@ -7,6 +7,7 @@ use std::sync::{
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rtrb::{Consumer, Producer};
 
+use super::calibrate::{calibration_ping_sample, CALIB_TOTAL_FRAMES};
 use super::drums::{DrumKitSamples, DrumPattern, DrumSynthEngine, DrumVoice};
 use super::metronome::Metronome;
 use super::mixer::{soft_clip, MixTrack, MultiTrackMixer};
@@ -42,6 +43,8 @@ pub enum TransportMode {
     Overdubbing = 2,
     /// 4-beat audible count-in that seamlessly transitions into `Overdubbing` on Beat 1.
     CountIn = 3,
+    /// 3-second Auto-Sync latency calibration test (emits 3 crisp clicks while recording).
+    Calibrating = 4,
 }
 
 impl TransportMode {
@@ -50,6 +53,7 @@ impl TransportMode {
             1 => Self::Playing,
             2 => Self::Overdubbing,
             3 => Self::CountIn,
+            4 => Self::Calibrating,
             _ => Self::Stopped,
         }
     }
@@ -90,6 +94,7 @@ pub enum OutputCommand {
         exclude_track_id: usize,
         count_in: bool,
     },
+    StartCalibration,
     Stop,
 }
 
@@ -646,6 +651,22 @@ impl OutputPlaybackState {
                             .store(true, Ordering::Release);
                     }
                 }
+                OutputCommand::StartCalibration => {
+                    self.mixer.set_recording_exclude(None);
+                    self.countin_pos = 0.0;
+                    self.mode = TransportMode::Calibrating;
+                    self.loop_drums_only = false;
+                    self.drums.silence_all();
+                    shared.countin_beat.store(0, Ordering::Relaxed);
+                    shared.drum_step.store(DRUM_STEP_NONE, Ordering::Relaxed);
+                    shared
+                        .mode
+                        .store(TransportMode::Calibrating as u8, Ordering::Relaxed);
+                    // Arm capture on the exact output callback frame that ping time 0 begins!
+                    self.input_shared
+                        .is_recording
+                        .store(true, Ordering::Release);
+                }
                 OutputCommand::Stop => {
                     self.mixer.set_recording_exclude(None);
                     self.mode = TransportMode::Stopped;
@@ -777,6 +798,21 @@ impl OutputPlaybackState {
                     soft_clip(l + dl + click + ref_s),
                     soft_clip(r + dr + click + ref_s),
                 )
+            }
+            TransportMode::Calibrating => {
+                if self.countin_pos >= CALIB_TOTAL_FRAMES as f64 {
+                    self.input_shared
+                        .is_recording
+                        .store(false, Ordering::Release);
+                    self.mode = TransportMode::Stopped;
+                    shared
+                        .mode
+                        .store(TransportMode::Stopped as u8, Ordering::Relaxed);
+                    return (0.0, 0.0);
+                }
+                let ping = calibration_ping_sample(self.countin_pos);
+                self.countin_pos += self.step;
+                (ping, ping)
             }
         }
     }

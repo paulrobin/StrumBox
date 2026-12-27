@@ -1,3 +1,4 @@
+pub mod calibrate;
 pub mod devices;
 pub mod drums;
 pub mod import;
@@ -274,6 +275,10 @@ impl AudioEngine {
         self.output_shared.transport_mode() == TransportMode::CountIn
     }
 
+    pub fn is_calibrating(&self) -> bool {
+        self.output_shared.transport_mode() == TransportMode::Calibrating
+    }
+
     /// Returns `Some(1..=4)` while the 4-beat count-in is running, or `None` otherwise.
     pub fn countin_beat(&self) -> Option<u8> {
         if !self.is_counting_in() {
@@ -292,7 +297,7 @@ impl AudioEngine {
     }
 
     pub fn is_active(&self) -> bool {
-        self.is_recording() || self.is_counting_in() || self.is_playing()
+        self.is_recording() || self.is_counting_in() || self.is_calibrating() || self.is_playing()
     }
 
     pub fn playhead_frames(&self) -> usize {
@@ -419,6 +424,26 @@ impl AudioEngine {
             self.input_shared.is_recording.store(true, Ordering::Release);
         }
 
+        Ok(())
+    }
+
+    /// Start the 3-second Auto-Sync latency calibration test (emits 3 clicks while capturing input).
+    pub fn start_calibration(&mut self) -> Result<(), String> {
+        if self._input_stream.is_none() {
+            return Err("Connect your guitar input first before calibrating.".into());
+        }
+        if self._output_stream.is_none() {
+            return Err("No speaker output device is available for calibration.".into());
+        }
+        self.stop_all();
+        if let Some(rx) = &mut self.record_rx {
+            while rx.pop().is_ok() {}
+        }
+        self.record_skip_remaining = 0;
+        self.output_shared
+            .mode
+            .store(TransportMode::Calibrating as u8, Ordering::Relaxed);
+        self.send_output_cmd(OutputCommand::StartCalibration);
         Ok(())
     }
 
