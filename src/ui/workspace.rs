@@ -53,6 +53,7 @@ impl StrumBoxApp {
         let mut auto_level_idx: Option<usize> = None;
         let mut clear_track_idx: Option<usize> = None;
         let mut reset_trim_idx: Option<usize> = None;
+        let mut open_fx_track_id: Option<usize> = None;
         let mut move_track_req: Option<(usize, usize)> = None;
         let mut start_drag: Option<(usize, waveform::ClipDragStart)> = None;
         let mut first_track_top_y: Option<f32> = None;
@@ -243,6 +244,9 @@ impl StrumBoxApp {
                                     if outcome.reset_trim {
                                         reset_trim_idx = Some(idx);
                                     }
+                                    if outcome.open_fx {
+                                        open_fx_track_id = Some(track.id);
+                                    }
                                     if outcome.clear {
                                         clear_track_idx = Some(idx);
                                     }
@@ -406,7 +410,14 @@ impl StrumBoxApp {
         if let Some(idx) = select_track_idx {
             if idx < self.project.tracks.len() && !self.project.tracks[idx].is_backing {
                 self.project.active_track = idx;
+                if self.fx_drawer_track_id.is_some() {
+                    self.fx_drawer_track_id = Some(self.project.tracks[idx].id);
+                }
+                self.sync_live_fx_to_audio();
             }
+        }
+        if let Some(tid) = open_fx_track_id {
+            self.toggle_fx_drawer_for_track(tid);
         }
         if let Some(ma) = marker_action {
             match ma {

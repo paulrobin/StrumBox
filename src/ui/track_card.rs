@@ -19,6 +19,7 @@ pub(super) struct TrackCardOutcome {
     pub repeat: bool,
     pub auto_level: bool,
     pub reset_trim: bool,
+    pub open_fx: bool,
     pub clear: bool,
     pub delete: bool,
 }
@@ -288,6 +289,7 @@ pub(super) fn show_track_card(
                 out.any_edit = true;
                 out.mix_changed = true;
             }
+            TrackContextAction::OpenFx => out.open_fx = true,
             TrackContextAction::Duplicate => out.duplicate = true,
             TrackContextAction::Clear => out.clear = true,
             TrackContextAction::Delete => out.delete = true,
@@ -525,18 +527,52 @@ fn show_vol_pan_rows(
             out.mix_changed = true;
         }
 
-        ui.label(RichText::new("R").size(10.5).color(theme::text_muted()));
-        ui.label(
-            RichText::new(StrumBoxApp::format_pan(track.pan))
-                .size(11.0)
-                .monospace()
-                .strong()
-                .color(if track.pan.abs() < 0.03 {
-                    theme::text_muted()
-                } else {
-                    Color32::from_rgb(0x03, 0x69, 0xA1)
-                }),
+        ui.allocate_ui_with_layout(
+            egui::vec2(26.0, 20.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.label(RichText::new("R").size(9.5).color(theme::text_muted()));
+                ui.label(
+                    RichText::new(StrumBoxApp::format_pan(track.pan))
+                        .size(9.5)
+                        .monospace()
+                        .strong()
+                        .color(if track.pan.abs() < 0.03 {
+                            theme::text_muted()
+                        } else {
+                            Color32::from_rgb(0x03, 0x69, 0xA1)
+                        }),
+                );
+            },
         );
+
+        // FX Pedalboard button (26 px wide — aligned directly under Solo & Full!)
+        let fx_active = track.fx.is_active();
+        if paint_action_pill(
+            ui,
+            egui::vec2(26.0, 19.0),
+            "FX",
+            &egui::FontId::proportional(10.0),
+            if fx_active {
+                Color32::WHITE
+            } else {
+                theme::text_secondary()
+            },
+            if fx_active {
+                Color32::from_rgb(0x7C, 0x3A, 0xED)
+            } else {
+                theme::subtle_bg()
+            },
+            true,
+            if fx_active {
+                "Open Guitar Pedalboard (FX active on this track)"
+            } else {
+                "Open Guitar Pedalboard (Gate, Metal Amp, EQ, Chorus, Delay, Reverb)"
+            },
+        ) {
+            out.open_fx = true;
+        }
     });
 }
 

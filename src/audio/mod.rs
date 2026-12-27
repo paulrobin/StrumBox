@@ -1,12 +1,14 @@
 pub mod calibrate;
 pub mod devices;
 pub mod drums;
+pub mod fx;
 pub mod import;
 pub mod metronome;
 pub mod mixer;
 pub mod resampler;
 pub mod tuner;
 
+use std::collections::HashSet;
 use std::sync::{atomic::Ordering, Arc};
 
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -17,12 +19,14 @@ use devices::{
     InputShared, OutputCommand, OutputShared, ReclaimGarbage, TransportMode, DRUM_STEP_NONE,
 };
 use drums::{DrumKitSamples, DrumPattern, DrumVoice};
+use fx::{TrackFxConfig, TrackFxProcessor};
 use mixer::MixTrack;
 use resampler::{InputChannelMode, INTERNAL_SAMPLE_RATE};
 
 /// Capacity of the lock-free recording ring buffer (~4 seconds at 48 kHz).
 const RECORD_RING_CAPACITY: usize = 48_000 * 4;
 const TUNER_RING_CAPACITY: usize = 16_384;
+const LIVE_MONITOR_RING_CAPACITY: usize = 4_096;
 const CMD_RING_CAPACITY: usize = 128;
 const RECLAIM_RING_CAPACITY: usize = 64;
 
@@ -39,6 +43,12 @@ pub struct AudioEngine {
     bpm: u16,
     drum_pattern: DrumPattern,
     drum_kit_samples: Arc<DrumKitSamples>,
+    live_monitor_enabled: bool,
+    live_fx: TrackFxConfig,
+    /// Track IDs that already have a pre-allocated `TrackFxProcessor` on the output thread.
+    fx_allocated_tracks: HashSet<usize>,
+    /// Live monitor consumer staged when input starts before output.
+    pending_live_rx: Option<Consumer<f32>>,
 
     input_shared: Arc<InputShared>,
     output_shared: Arc<OutputShared>,
@@ -73,6 +83,10 @@ impl AudioEngine {
             bpm,
             drum_pattern,
             drum_kit_samples: kit_samples,
+            live_monitor_enabled: false,
+            live_fx: TrackFxConfig::default(),
+            fx_allocated_tracks: HashSet::new(),
+            pending_live_rx: None,
             input_shared: Arc::new(InputShared::new(InputChannelMode::Input1)),
             output_shared: Arc::new(OutputShared::new()),
             _input_stream: None,
@@ -155,6 +169,9 @@ impl AudioEngine {
             self.selected_output = Some(index);
             self.last_error = None;
             self.rebuild_output_stream();
+            if self._input_stream.is_some() {
+                self.rebuild_input_stream();
+            }
         }
     }
 
@@ -329,9 +346,58 @@ impl AudioEngine {
         }
     }
 
-    /// Upload the full multi-track mix snapshot to the output thread.
-    pub fn load_mix(&mut self, tracks: Vec<MixTrack>) {
+    /// Upload the full multi-track mix snapshot to the output thread, pre-allocating
+    /// per-track FX processors on the UI thread for any active pedalboards.
+    pub fn load_mix(&mut self, mut tracks: Vec<MixTrack>) {
+        let sr = self.output_rate.unwrap_or(INTERNAL_SAMPLE_RATE);
+        let live_ids: HashSet<usize> = tracks.iter().map(|t| t.id).collect();
+        self.fx_allocated_tracks.retain(|id| live_ids.contains(id));
+
+        for t in &mut tracks {
+            if t.fx_config.is_active() && !self.fx_allocated_tracks.contains(&t.id) {
+                t.fx = Some(Box::new(TrackFxProcessor::new(sr, t.fx_config)));
+                self.fx_allocated_tracks.insert(t.id);
+            }
+        }
         self.send_output_cmd(OutputCommand::LoadMix(tracks));
+    }
+
+    /// Live-update a single track's pedalboard config (allocating its DSP buffers once on the UI thread).
+    pub fn update_track_fx(&mut self, id: usize, fx: TrackFxConfig) {
+        let new_processor = if fx.is_active() && !self.fx_allocated_tracks.contains(&id) {
+            let sr = self.output_rate.unwrap_or(INTERNAL_SAMPLE_RATE);
+            self.fx_allocated_tracks.insert(id);
+            Some(Box::new(TrackFxProcessor::new(sr, fx)))
+        } else {
+            None
+        };
+        self.send_output_cmd(OutputCommand::UpdateTrackFx {
+            id,
+            fx,
+            new_processor,
+        });
+    }
+
+    pub fn is_live_monitor_enabled(&self) -> bool {
+        self.live_monitor_enabled
+    }
+
+    /// Toggle real-time Live FX guitar monitoring through PC speakers / headphones.
+    pub fn set_live_monitor(&mut self, enabled: bool, fx: TrackFxConfig) {
+        self.live_monitor_enabled = enabled;
+        self.live_fx = fx;
+        self.input_shared
+            .live_monitor_enabled
+            .store(enabled, Ordering::Relaxed);
+        self.send_output_cmd(OutputCommand::SetLiveMonitor { enabled, fx });
+    }
+
+    /// Update the active Live FX pedalboard config without changing on/off state.
+    pub fn set_live_fx(&mut self, fx: TrackFxConfig) {
+        self.live_fx = fx;
+        if self.live_monitor_enabled {
+            self.send_output_cmd(OutputCommand::SetLiveMonitor { enabled: true, fx });
+        }
     }
 
     /// Live-update a single track's volume, stereo pan, mute, or solo without reloading sample buffers.
@@ -481,12 +547,24 @@ impl AudioEngine {
 
         let (tx, rx) = RingBuffer::new(RECORD_RING_CAPACITY);
         let (tuner_tx, tuner_rx) = RingBuffer::new(TUNER_RING_CAPACITY);
-        match start_input_stream(dev, Arc::clone(&self.input_shared), tx, tuner_tx) {
+        let (live_tx, live_rx) = RingBuffer::new(LIVE_MONITOR_RING_CAPACITY);
+        match start_input_stream(
+            dev,
+            Arc::clone(&self.input_shared),
+            tx,
+            tuner_tx,
+            live_tx,
+        ) {
             Ok((stream, rate, _ch)) => {
                 self._input_stream = Some(stream);
                 self.record_rx = Some(rx);
                 self.tuner_rx = Some(tuner_rx);
                 self.input_rate = Some(rate);
+                if self.cmd_tx.is_some() {
+                    self.send_output_cmd(OutputCommand::AttachLiveInput(live_rx));
+                } else {
+                    self.pending_live_rx = Some(live_rx);
+                }
             }
             Err(e) => {
                 self.last_error = Some(e);
@@ -499,6 +577,7 @@ impl AudioEngine {
         self.cmd_tx = None;
         self.reclaim_rx = None;
         self.output_rate = None;
+        self.fx_allocated_tracks.clear();
 
         let Some(idx) = self.selected_output else {
             if self.last_error.is_none() {
@@ -512,6 +591,7 @@ impl AudioEngine {
 
         let (tx, rx) = RingBuffer::new(CMD_RING_CAPACITY);
         let (reclaim_tx, reclaim_rx) = RingBuffer::new(RECLAIM_RING_CAPACITY);
+        let live_rx = self.pending_live_rx.take();
         match start_output_stream(
             dev,
             Arc::clone(&self.output_shared),
@@ -522,6 +602,9 @@ impl AudioEngine {
             self.bpm,
             self.drum_pattern.clone(),
             Arc::clone(&self.drum_kit_samples),
+            live_rx,
+            self.live_monitor_enabled,
+            self.live_fx,
         ) {
             Ok((stream, rate, _ch)) => {
                 self._output_stream = Some(stream);

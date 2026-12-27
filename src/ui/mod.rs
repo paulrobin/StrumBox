@@ -5,6 +5,7 @@ mod drag;
 pub mod drums;
 pub mod meter;
 mod modals;
+pub mod pedalboard;
 mod ruler;
 pub mod theme;
 mod title_bar;
@@ -75,6 +76,8 @@ pub struct StrumBoxApp {
     /// Collapsible bottom Drum Machine drawer state.
     show_drums_drawer: bool,
     drum_drawer: DrumDrawerState,
+    /// Collapsible bottom Guitar Pedalboard drawer (`Some(track_id)` when open).
+    fx_drawer_track_id: Option<usize>,
     /// Floating Guitar Tuner popup state.
     tuner: TunerUiState,
     /// Horizontal timeline zoom multiplier (`0.25` = zoomed out 4x, `1.0` = fit, up to `8.0`).
@@ -145,6 +148,7 @@ impl StrumBoxApp {
             track_drag: None,
             show_drums_drawer: false,
             drum_drawer,
+            fx_drawer_track_id: None,
             tuner: TunerUiState::new(),
             timeline_zoom: 1.0,
             timeline_viewport_rect: None,
@@ -213,6 +217,25 @@ impl StrumBoxApp {
 
     pub(super) fn sync_drums_to_audio(&mut self) {
         self.audio.set_drums(self.project.drums.clone());
+    }
+
+    pub(super) fn sync_live_fx_to_audio(&mut self) {
+        let fx = self
+            .fx_drawer_track_id
+            .and_then(|tid| self.project.tracks.iter().find(|t| t.id == tid))
+            .map(|t| t.fx)
+            .unwrap_or_else(|| self.project.active_track().fx);
+        self.audio.set_live_fx(fx);
+    }
+
+    pub(super) fn toggle_fx_drawer_for_track(&mut self, track_id: usize) {
+        if self.fx_drawer_track_id == Some(track_id) {
+            self.fx_drawer_track_id = None;
+        } else {
+            self.show_drums_drawer = false;
+            self.fx_drawer_track_id = Some(track_id);
+            self.sync_live_fx_to_audio();
+        }
     }
 
     fn bounce_drums_to_timeline(&mut self, bars: u8) {
@@ -513,6 +536,59 @@ impl eframe::App for StrumBoxApp {
             }
             if let Some(msg) = drum_action.status_message {
                 self.status_notice = Some(msg);
+            }
+        }
+
+        // 6b. Collapsible Bottom Guitar Pedalboard (FX) Drawer
+        if let Some(fx_tid) = self.fx_drawer_track_id {
+            if let Some(t_idx) = self.project.tracks.iter().position(|t| t.id == fx_tid) {
+                let live_on = self.audio.is_live_monitor_enabled();
+                let busy = self.calibrating || self.is_worker_busy();
+                let mut pb_action = pedalboard::PedalboardAction::default();
+
+                egui::TopBottomPanel::bottom("pedalboard_drawer")
+                    .show_separator_line(false)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::canvas_bg())
+                            .inner_margin(egui::Margin {
+                                left: 18,
+                                right: 18,
+                                top: 4,
+                                bottom: 12,
+                            }),
+                    )
+                    .show(ctx, |ui| {
+                        pb_action = pedalboard::show_pedalboard_drawer(
+                            ui,
+                            &mut self.project.tracks[t_idx],
+                            live_on,
+                            busy,
+                        );
+                    });
+
+                if pb_action.fx_changed {
+                    let fx = self.project.tracks[t_idx].fx;
+                    self.project.dirty = true;
+                    self.audio.update_track_fx(fx_tid, fx);
+                    self.sync_live_fx_to_audio();
+                }
+                if pb_action.toggle_live_monitor {
+                    let next = !self.audio.is_live_monitor_enabled();
+                    let fx = self.project.tracks[t_idx].fx;
+                    self.audio.set_live_monitor(next, fx);
+                    self.status_notice = Some(if next {
+                        "Live FX Monitor ON — wear headphones for high-gain Metal to prevent feedback!"
+                            .into()
+                    } else {
+                        "Live FX Monitor OFF".into()
+                    });
+                }
+                if pb_action.close_requested {
+                    self.fx_drawer_track_id = None;
+                }
+            } else {
+                self.fx_drawer_track_id = None;
             }
         }
 

@@ -2,7 +2,7 @@
 ; Builds StrumBox-Setup.exe with Desktop/Start Menu shortcuts and .sb file association.
 
 #ifndef AppVersion
-  #define AppVersion "0.5.0"
+  #define AppVersion "0.6.0"
 #endif
 
 [Setup]

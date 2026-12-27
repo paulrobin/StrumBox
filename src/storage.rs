@@ -9,6 +9,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::audio::drums::{render_pattern_to_stereo, DrumPattern};
+use crate::audio::fx::{TrackFxConfig, TrackFxProcessor};
 use crate::audio::metronome::Metronome;
 use crate::audio::mixer::{soft_clip, MixTrack, MultiTrackMixer};
 use crate::audio::resampler::INTERNAL_SAMPLE_RATE;
@@ -81,6 +82,8 @@ struct TrackManifest {
     pan: f32,
     muted: bool,
     solo: bool,
+    #[serde(default)]
+    fx: TrackFxConfig,
     #[serde(default)]
     audio_file: Option<String>,
     /// v2 multi-clip list (each clip references a lossless 32-bit float WAV inside the `.sb` ZIP).
@@ -216,6 +219,7 @@ pub fn save_snapshot_sb(snapshot: &SaveSnapshot, path: &Path) -> Result<PathBuf,
             pan: track.pan,
             muted: track.muted,
             solo: track.solo,
+            fx: track.fx,
             audio_file: None,
             clips: clip_manifests,
         });
@@ -316,6 +320,7 @@ pub fn load_project_sb(path: &Path) -> Result<Project, String> {
         track.pan = tm.pan.clamp(-1.0, 1.0);
         track.muted = tm.muted;
         track.solo = tm.solo;
+        track.fx = tm.fx;
 
         if !tm.clips.is_empty() {
             // v2 multi-clip track
@@ -368,7 +373,8 @@ pub fn load_project_sb(path: &Path) -> Result<Project, String> {
 /// Mix all audible tracks (plus optional live drum machine groove) and export a clean
 /// 16-bit 48 kHz stereo `.WAV` song file with -1.0 dBTP headroom and TPDF dither.
 pub fn export_mix_wav(
-    tracks: Vec<MixTrack>,
+    mut tracks: Vec<MixTrack>,
+    bpm: u16,
     live_drums: Option<(DrumPattern, u16)>,
     path: &Path,
 ) -> Result<ExportSummary, String> {
@@ -380,6 +386,15 @@ pub fn export_mix_wav(
             has_audio && if any_solo { t.solo } else { !t.muted }
         })
         .count();
+
+    for t in &mut tracks {
+        if t.fx_config.is_active() {
+            t.fx = Some(Box::new(TrackFxProcessor::new(
+                INTERNAL_SAMPLE_RATE,
+                t.fx_config,
+            )));
+        }
+    }
 
     let mut mixer = MultiTrackMixer::new();
     mixer.set_tracks(tracks);
@@ -394,8 +409,8 @@ pub fn export_mix_wav(
 
     let mut total_frames = mixer.song_end_frames();
     if total_frames == 0 && drums_active {
-        if let Some((_, bpm)) = &live_drums {
-            total_frames = (Metronome::frames_per_beat(*bpm) * 4.0 * 8.0).round() as usize;
+        if let Some((_, d_bpm)) = &live_drums {
+            total_frames = (Metronome::frames_per_beat(*d_bpm) * 4.0 * 8.0).round() as usize;
         }
     }
 
@@ -406,25 +421,44 @@ pub fn export_mix_wav(
         );
     }
 
+    // Allow reverb / delay tails to ring out cleanly past the final clip edge (up to 2 s)
+    let tail_frames = if mixer.has_any_fx_tail() {
+        INTERNAL_SAMPLE_RATE as usize * 2
+    } else {
+        0
+    };
+    let render_frames = total_frames + tail_frames;
+
     let rendered_drums = match live_drums {
-        Some((pat, bpm)) if pat.enabled => Some(render_pattern_to_stereo(&pat, bpm, total_frames)),
+        Some((pat, d_bpm)) if pat.enabled => Some(render_pattern_to_stereo(&pat, d_bpm, total_frames)),
         _ => None,
     };
 
-    let mut mix_l = Vec::with_capacity(total_frames);
-    let mut mix_r = Vec::with_capacity(total_frames);
+    let mut mix_l = Vec::with_capacity(render_frames);
+    let mut mix_r = Vec::with_capacity(render_frames);
     let mut max_peak = 0.0f32;
 
-    for frame in 0..total_frames {
-        let (mut l, mut r) = mixer.mix_raw_stereo_at(frame as f64);
-        if let Some((dl, dr)) = &rendered_drums {
-            l += dl[frame];
-            r += dr[frame];
+    for frame in 0..render_frames {
+        let (mut l, mut r) = mixer.mix_raw_stereo_at(frame as f64, bpm);
+        if frame < total_frames {
+            if let Some((dl, dr)) = &rendered_drums {
+                l += dl[frame];
+                r += dr[frame];
+            }
         }
         max_peak = max_peak.max(l.abs()).max(r.abs());
         mix_l.push(l);
         mix_r.push(r);
     }
+
+    // Trim trailing silent tail frames below -72 dBFS while preserving full song length
+    let mut final_frames = render_frames;
+    while final_frames > total_frames
+        && mix_l[final_frames - 1].abs().max(mix_r[final_frames - 1].abs()) < 2.5e-4
+    {
+        final_frames -= 1;
+    }
+    let total_frames = final_frames;
 
     const EXPORT_CEILING: f32 = 0.89125;
     let gain = if max_peak > EXPORT_CEILING {
@@ -590,6 +624,7 @@ mod tests {
         p.tracks[0].name = "Rhythm Crunch".into();
         p.tracks[0].volume = 0.92;
         p.tracks[0].pan = -0.5;
+        p.tracks[0].fx = crate::audio::fx::FxPreset::ThrashMetal.to_config();
         let cid = p.alloc_clip_id();
         let mut clip = Clip::from_stereo_audio(cid, 500, vec![0.1; 20_000], None);
         clip.trim_start = 1_000;
@@ -645,6 +680,10 @@ mod tests {
         assert_eq!(loaded.tracks[0].clips[1].start_frame, 14_500);
         assert!((loaded.tracks[0].volume - 0.92).abs() < 1e-5);
         assert!((loaded.tracks[0].pan - (-0.5)).abs() < 1e-5);
+        assert_eq!(
+            loaded.tracks[0].fx,
+            crate::audio::fx::FxPreset::ThrashMetal.to_config()
+        );
         assert!(loaded.loop_enabled);
         assert_eq!(loaded.loop_start_bar, 2);
         assert_eq!(loaded.loop_end_bar, 6);
@@ -676,7 +715,7 @@ mod tests {
             .push(Clip::from_stereo_audio(c1, 0, vec![-0.5; 4_800], None));
 
         let wav_path = temp_path("export_test.wav");
-        let summary = export_mix_wav(p.build_mix_snapshot(), None, &wav_path)
+        let summary = export_mix_wav(p.build_mix_snapshot(), p.bpm, None, &wav_path)
             .expect("export WAV should succeed");
 
         assert_eq!(summary.audible_tracks, 1);

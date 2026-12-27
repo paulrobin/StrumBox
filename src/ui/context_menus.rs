@@ -22,6 +22,7 @@ pub(super) enum ClipContextAction {
 /// Action chosen from right-clicking a track header card.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum TrackContextAction {
+    OpenFx,
     SetColor(usize),
     MoveUp,
     MoveDown,
@@ -293,6 +294,12 @@ pub(super) fn show_track_card_context_menu(
                             .strong()
                             .color(theme::text_muted()),
                     );
+                    ui.separator();
+
+                    if ui.button("Open Pedalboard (FX)...").clicked() {
+                        action = Some(TrackContextAction::OpenFx);
+                        close = true;
+                    }
                     ui.separator();
 
                     // 6-swatch Track Color picker row

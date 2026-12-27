@@ -48,10 +48,12 @@ impl StrumBoxApp {
         self.stop_all();
         self.project = Project::new();
         self.drum_drawer = DrumDrawerState::new();
+        self.fx_drawer_track_id = None;
         self.timeline_zoom = 1.0;
         self.sync_metronome_to_audio();
         self.sync_drums_to_audio();
         self.sync_mix_to_audio();
+        self.sync_live_fx_to_audio();
         self.audio.seek_playback(0);
         self.status_notice = Some("Started a fresh blank song!".into());
     }
@@ -214,15 +216,16 @@ impl StrumBoxApp {
         self.status_notice = Some(format!("Exporting \"{fname}\"..."));
 
         let mix = self.project.build_mix_snapshot();
+        let bpm = self.project.bpm;
         let live_drums = if self.project.drums.enabled {
-            Some((self.project.drums.clone(), self.project.bpm))
+            Some((self.project.drums.clone(), bpm))
         } else {
             None
         };
         let (tx, rx) = mpsc::channel();
         self.worker = Some(WorkerJob::Export(rx));
         std::thread::spawn(move || {
-            let res = export_mix_wav(mix, live_drums, &path);
+            let res = export_mix_wav(mix, bpm, live_drums, &path);
             let _ = tx.send(res);
         });
     }
@@ -297,10 +300,12 @@ impl StrumBoxApp {
                     self.project = loaded;
                     self.drum_drawer = DrumDrawerState::new();
                     self.drum_drawer.preset_label = "Saved Beat".to_string();
+                    self.fx_drawer_track_id = None;
                     self.timeline_zoom = 1.0;
                     self.sync_metronome_to_audio();
                     self.sync_drums_to_audio();
                     self.sync_mix_to_audio();
+                    self.sync_live_fx_to_audio();
                     self.audio.seek_playback(0);
                     self.status_notice =
                         Some(format!("Opened \"{name}.sb\" ({count} tracks)!"));

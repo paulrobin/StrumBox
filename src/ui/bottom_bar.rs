@@ -77,6 +77,62 @@ impl StrumBoxApp {
                 .clicked()
             {
                 self.show_drums_drawer = !self.show_drums_drawer;
+                if self.show_drums_drawer {
+                    self.fx_drawer_track_id = None;
+                }
+            }
+
+            let fx_open = self.fx_drawer_track_id.is_some();
+            let live_fx_on = self.audio.is_live_monitor_enabled();
+            let active_fx_on = self.project.active_track().fx.is_active();
+            let fx_label = if live_fx_on {
+                "● Pedalboard (LIVE)"
+            } else if fx_open {
+                "Pedalboard ▼"
+            } else if active_fx_on {
+                "● Pedalboard (FX)"
+            } else {
+                "Pedalboard (FX)"
+            };
+            let fx_btn = egui::Button::new(
+                RichText::new(fx_label)
+                    .size(13.0)
+                    .strong()
+                    .color(if live_fx_on || fx_open || active_fx_on {
+                        Color32::WHITE
+                    } else {
+                        theme::adaptive(
+                            Color32::from_rgb(0xB9, 0x1C, 0x1C),
+                            Color32::from_rgb(0xFC, 0xA5, 0xA5),
+                        )
+                    }),
+            )
+            .fill(if live_fx_on {
+                theme::RECORD_RED
+            } else if fx_open || active_fx_on {
+                Color32::from_rgb(0x7C, 0x3A, 0xED)
+            } else {
+                theme::adaptive(
+                    Color32::from_rgb(0xFF, 0xEA, 0xEA),
+                    Color32::from_rgb(0x45, 0x0A, 0x0A),
+                )
+            })
+            .stroke(Stroke::new(
+                1.0_f32,
+                theme::adaptive(
+                    Color32::from_rgb(0xFC, 0xA5, 0xA5),
+                    Color32::from_rgb(0x99, 0x1B, 0x1B),
+                ),
+            ))
+            .corner_radius(CornerRadius::same(12))
+            .min_size(egui::vec2(142.0, 34.0));
+            if ui
+                .add(fx_btn)
+                .on_hover_text("Open the 6-pedal Guitar FX board (Gate, Metal Amp, EQ, Chorus, Delay, Reverb)")
+                .clicked()
+            {
+                let tid = self.project.active_track().id;
+                self.toggle_fx_drawer_for_track(tid);
             }
 
             let backing_btn = egui::Button::new(

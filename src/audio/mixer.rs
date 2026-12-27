@@ -1,6 +1,7 @@
 use std::f32::consts::{FRAC_PI_4, PI};
 use std::sync::Arc;
 
+use super::fx::{TrackFxConfig, TrackFxProcessor};
 use super::resampler::cubic_hermite;
 
 /// Short edge fade (~3 ms at 48 kHz) applied at cropped clip edges so trims never click.
@@ -133,7 +134,6 @@ impl MixClip {
 }
 
 /// A lock-free playback snapshot of one multi-clip track owned by the audio mixer.
-#[derive(Clone)]
 pub struct MixTrack {
     pub id: usize,
     pub clips: Vec<MixClip>,
@@ -147,6 +147,10 @@ pub struct MixTrack {
     /// Real-time smoothed channel gains (managed internally by `MultiTrackMixer`).
     pub cur_gain_l: f32,
     pub cur_gain_r: f32,
+    /// Per-track guitar pedalboard config.
+    pub fx_config: TrackFxConfig,
+    /// Pre-allocated per-track FX processor (allocated on UI/export thread, never in WASAPI callback).
+    pub fx: Option<Box<TrackFxProcessor>>,
 }
 
 impl MixTrack {
@@ -259,9 +263,15 @@ impl MultiTrackMixer {
             .any(|t| !t.excluded_for_record && t.solo);
 
         for t in &mut tracks {
-            if let Some(prev) = self.tracks.iter().find(|p| p.id == t.id) {
+            if let Some(prev) = self.tracks.iter_mut().find(|p| p.id == t.id) {
                 t.cur_gain_l = prev.cur_gain_l;
                 t.cur_gain_r = prev.cur_gain_r;
+                if t.fx.is_none() {
+                    if let Some(mut prev_fx) = prev.fx.take() {
+                        prev_fx.set_config(t.fx_config);
+                        t.fx = Some(prev_fx);
+                    }
+                }
             } else {
                 let (gl, gr) = t.target_gains(next_any_solo);
                 t.cur_gain_l = gl;
@@ -298,6 +308,45 @@ impl MultiTrackMixer {
         self.recompute_meta();
     }
 
+    /// Live-update a track's pedalboard configuration without allocating on the audio thread.
+    /// If `new_processor` is unused because a processor already exists, returns it for UI reclaim.
+    pub fn update_track_fx(
+        &mut self,
+        id: usize,
+        fx: TrackFxConfig,
+        new_processor: Option<Box<TrackFxProcessor>>,
+    ) -> Option<Box<TrackFxProcessor>> {
+        if let Some(t) = self.tracks.iter_mut().find(|t| t.id == id) {
+            t.fx_config = fx;
+            if let Some(existing) = t.fx.as_mut() {
+                existing.set_config(fx);
+                return new_processor;
+            } else if let Some(mut proc) = new_processor {
+                proc.set_config(fx);
+                t.fx = Some(proc);
+                return None;
+            }
+        }
+        new_processor
+    }
+
+    /// Clear all delay/reverb/filter tails (called on Seek, Stop, and Overdub start).
+    pub fn reset_all_fx(&mut self) {
+        for t in &mut self.tracks {
+            if let Some(fx) = t.fx.as_mut() {
+                fx.reset();
+            }
+        }
+    }
+
+    /// True if any audible track has Reverb or Delay enabled (for `.WAV` export ring-out tail).
+    pub fn has_any_fx_tail(&self) -> bool {
+        self.tracks.iter().any(|t| {
+            let (gl, gr) = t.target_gains(self.any_solo);
+            (gl > 0.0 || gr > 0.0) && t.fx_config.has_tail()
+        })
+    }
+
     pub fn song_end_frames(&self) -> usize {
         self.song_end_frames
     }
@@ -316,9 +365,9 @@ impl MultiTrackMixer {
     }
 
     /// Real-time mix with ~8 ms per-sample gain smoothing on Volume, Pan, Mute, and Solo
-    /// to completely eliminate slider zipper noise and mute/solo speaker pops.
+    /// plus per-track non-destructive guitar pedalboard FX.
     #[inline]
-    pub fn mix_raw_stereo_realtime(&mut self, pos: f64) -> (f32, f32) {
+    pub fn mix_raw_stereo_realtime(&mut self, pos: f64, bpm: u16) -> (f32, f32) {
         let mut sum_l = 0.0f32;
         let mut sum_r = 0.0f32;
         let any_solo = self.any_solo;
@@ -337,7 +386,12 @@ impl MultiTrackMixer {
             if t.cur_gain_l == 0.0 && t.cur_gain_r == 0.0 {
                 continue;
             }
-            let (l, r) = t.sample_stereo_at(pos);
+            let (mut l, mut r) = t.sample_stereo_at(pos);
+            if let Some(fx) = t.fx.as_mut() {
+                if fx.config().is_active() {
+                    (l, r) = fx.process_stereo(l, r, bpm);
+                }
+            }
             sum_l += l * t.cur_gain_l;
             sum_r += r * t.cur_gain_r;
         }
@@ -346,15 +400,21 @@ impl MultiTrackMixer {
 
     /// Instantaneous (non-smoothed) mix for offline `.WAV` export and exact-gain sampling.
     #[inline]
-    pub fn mix_raw_stereo_at(&self, pos: f64) -> (f32, f32) {
+    pub fn mix_raw_stereo_at(&mut self, pos: f64, bpm: u16) -> (f32, f32) {
         let mut sum_l = 0.0f32;
         let mut sum_r = 0.0f32;
-        for t in &self.tracks {
-            let (gl, gr) = t.target_gains(self.any_solo);
+        let any_solo = self.any_solo;
+        for t in &mut self.tracks {
+            let (gl, gr) = t.target_gains(any_solo);
             if gl == 0.0 && gr == 0.0 {
                 continue;
             }
-            let (l, r) = t.sample_stereo_at(pos);
+            let (mut l, mut r) = t.sample_stereo_at(pos);
+            if let Some(fx) = t.fx.as_mut() {
+                if fx.config().is_active() {
+                    (l, r) = fx.process_stereo(l, r, bpm);
+                }
+            }
             sum_l += l * gl;
             sum_r += r * gr;
         }
@@ -364,8 +424,8 @@ impl MultiTrackMixer {
     /// Instantaneous mix with soft clipping applied to both channels.
     #[inline]
     #[allow(dead_code)]
-    pub fn mix_at_stereo(&self, pos: f64) -> (f32, f32) {
-        let (l, r) = self.mix_raw_stereo_at(pos);
+    pub fn mix_at_stereo(&mut self, pos: f64) -> (f32, f32) {
+        let (l, r) = self.mix_raw_stereo_at(pos, 120);
         (soft_clip(l), soft_clip(r))
     }
 }
@@ -401,6 +461,8 @@ mod tests {
             excluded_for_record: false,
             cur_gain_l: 0.0,
             cur_gain_r: 0.0,
+            fx_config: TrackFxConfig::default(),
+            fx: None,
         }
     }
 
@@ -438,6 +500,8 @@ mod tests {
             excluded_for_record: false,
             cur_gain_l: 0.0,
             cur_gain_r: 0.0,
+            fx_config: TrackFxConfig::default(),
+            fx: None,
         };
         mixer.set_tracks(vec![
             mk_mono(1, 0, vec![0.4, 0.4, 0.4, 0.4], 1.0, false, false),
@@ -479,16 +543,16 @@ mod tests {
     fn realtime_mixer_smooths_mute_without_abrupt_jump() {
         let mut mixer = MultiTrackMixer::with_sample_rate(48_000);
         mixer.set_tracks(vec![mk_mono(1, 0, vec![1.0; 4_800], 1.0, false, false)]);
-        let (initial, _) = mixer.mix_raw_stereo_realtime(10.0);
+        let (initial, _) = mixer.mix_raw_stereo_realtime(10.0, 120);
         assert!((initial - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
 
         mixer.update_track_params(1, 1.0, 0.0, true, false);
-        let (after_one, _) = mixer.mix_raw_stereo_realtime(11.0);
+        let (after_one, _) = mixer.mix_raw_stereo_realtime(11.0, 120);
         assert!(after_one > 0.5 && after_one < initial);
 
         let mut last = after_one;
         for i in 12..2_900 {
-            last = mixer.mix_raw_stereo_realtime(i as f64).0;
+            last = mixer.mix_raw_stereo_realtime(i as f64, 120).0;
         }
         assert!(last < 0.002, "Smoothed mute did not converge: {last}");
     }

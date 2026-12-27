@@ -16,6 +16,7 @@ pub fn start_input_stream(
     shared: Arc<InputShared>,
     mut sample_tx: Producer<f32>,
     mut tuner_tx: Producer<f32>,
+    mut live_tx: Producer<f32>,
 ) -> Result<(cpal::Stream, u32, u16), String> {
     let supported = device
         .default_input_config()
@@ -40,25 +41,30 @@ pub fn start_input_stream(
                          dc_blocker: &mut DcBlocker,
                          resampler: &mut StreamingResampler,
                          sample_tx: &mut Producer<f32>,
-                         tuner_tx: &mut Producer<f32>| {
+                         tuner_tx: &mut Producer<f32>,
+                         live_tx: &mut Producer<f32>| {
         let mode = InputChannelMode::from_u8(shared.channel_mode.load(Ordering::Relaxed));
         let raw_mono = if shared.input_muted.load(Ordering::Relaxed) {
             0.0
         } else {
             extract_input_sample(frame, mode)
         };
-        // Strip sub-20 Hz DC bias & desk rumble before metering, tuner, and recording
+        // Strip sub-20 Hz DC bias & desk rumble before metering, tuner, live FX, and recording
         let mono = dc_blocker.process(raw_mono);
         shared.update_peak(mono.abs());
 
         let recording = shared.is_recording.load(Ordering::Acquire);
         let tuning = shared.tuner_enabled.load(Ordering::Relaxed);
+        let live_mon = shared.live_monitor_enabled.load(Ordering::Relaxed);
         resampler.push_sample(mono, |s| {
             if recording {
                 let _ = sample_tx.push(s);
             }
             if tuning {
                 let _ = tuner_tx.push(s);
+            }
+            if live_mon {
+                let _ = live_tx.push(s);
             }
         });
     };
@@ -75,6 +81,7 @@ pub fn start_input_stream(
                         &mut resampler,
                         &mut sample_tx,
                         &mut tuner_tx,
+                        &mut live_tx,
                     );
                 }
             },
@@ -96,6 +103,7 @@ pub fn start_input_stream(
                         &mut resampler,
                         &mut sample_tx,
                         &mut tuner_tx,
+                        &mut live_tx,
                     );
                 }
             },
@@ -117,6 +125,7 @@ pub fn start_input_stream(
                         &mut resampler,
                         &mut sample_tx,
                         &mut tuner_tx,
+                        &mut live_tx,
                     );
                 }
             },
@@ -138,6 +147,7 @@ pub fn start_input_stream(
                         &mut resampler,
                         &mut sample_tx,
                         &mut tuner_tx,
+                        &mut live_tx,
                     );
                 }
             },

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use eframe::egui::Color32;
 
+use crate::audio::fx::TrackFxConfig;
 use crate::audio::mixer::MixTrack;
 use crate::audio::resampler::INTERNAL_SAMPLE_RATE;
 
@@ -81,6 +82,8 @@ pub struct Track {
     pub pan: f32,
     pub muted: bool,
     pub solo: bool,
+    /// Per-track guitar pedalboard configuration (saved in `.sb`, non-destructive).
+    pub fx: TrackFxConfig,
 }
 
 impl Track {
@@ -96,6 +99,7 @@ impl Track {
             pan: 0.0,
             muted: false,
             solo: false,
+            fx: TrackFxConfig::default(),
         }
     }
 
@@ -172,6 +176,8 @@ impl Track {
             excluded_for_record: false,
             cur_gain_l: 0.0,
             cur_gain_r: 0.0,
+            fx_config: self.fx,
+            fx: None,
         }
     }
 }

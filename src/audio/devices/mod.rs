@@ -7,8 +7,10 @@ use std::sync::{
 };
 
 use cpal::traits::{DeviceTrait, HostTrait};
+use rtrb::Consumer;
 
 use super::drums::{DrumKitSamples, DrumPattern, DrumVoice};
+use super::fx::{TrackFxConfig, TrackFxProcessor};
 use super::mixer::MixTrack;
 use super::resampler::InputChannelMode;
 
@@ -21,6 +23,8 @@ pub use output::start_output_stream;
 pub enum ReclaimGarbage {
     OldTracks(Vec<MixTrack>),
     OldKit(Arc<DrumKitSamples>),
+    OldFx(Box<TrackFxProcessor>),
+    OldLiveRx(Consumer<f32>),
 }
 
 /// Sentinel value in `OutputShared::drum_step` indicating no active sequencer step.
@@ -69,6 +73,16 @@ pub enum OutputCommand {
         muted: bool,
         solo: bool,
     },
+    UpdateTrackFx {
+        id: usize,
+        fx: TrackFxConfig,
+        new_processor: Option<Box<TrackFxProcessor>>,
+    },
+    SetLiveMonitor {
+        enabled: bool,
+        fx: TrackFxConfig,
+    },
+    AttachLiveInput(Consumer<f32>),
     SetMetronome {
         enabled: bool,
         bpm: u16,
@@ -103,6 +117,7 @@ pub struct InputShared {
     pub channel_mode: AtomicU8,
     pub is_recording: AtomicBool,
     pub tuner_enabled: AtomicBool,
+    pub live_monitor_enabled: AtomicBool,
     pub input_muted: AtomicBool,
     pub peak_bits: AtomicU32,
     pub clipped: AtomicBool,
@@ -114,6 +129,7 @@ impl InputShared {
             channel_mode: AtomicU8::new(mode.to_u8()),
             is_recording: AtomicBool::new(false),
             tuner_enabled: AtomicBool::new(false),
+            live_monitor_enabled: AtomicBool::new(false),
             input_muted: AtomicBool::new(false),
             peak_bits: AtomicU32::new(0.0f32.to_bits()),
             clipped: AtomicBool::new(false),
