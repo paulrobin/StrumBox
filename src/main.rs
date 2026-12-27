@@ -29,6 +29,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("StrumBox — Simple Guitar Studio")
+            .with_decorations(false)
             .with_inner_size([1160.0, 700.0])
             .with_min_inner_size([860.0, 540.0])
             .with_icon(load_window_icon()),

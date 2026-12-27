@@ -18,19 +18,19 @@ cargo test --offline && cargo build --release --offline
 
 ## Architecture Map
 - `src/main.rs` — Window bootstrap, icon loading, `.sb` double-click launch, `.old` updater cleanup.
-- `src/project.rs` — Song state: `Project`, `Track`, multi-clip `Clip` (`Arc<Vec<f32>>`), `SectionMarker`, `UndoAction`.
+- `src/project/` — Song state: `mod.rs` (`Project`), `clip.rs` (multi-clip `Arc<Vec<f32>>`), `track.rs` (`Track`/palette), `edits.rs` (split/repeat/dup/auto-level/markers), `undo.rs`.
 - `src/storage.rs` — `.sb` ZIP save/load (deduplicated lossless 32-bit float WAVs) & 16-bit −1 dBTP TPDF-dithered `.WAV` export.
 - `src/updater.rs` — Background GitHub Release checker & silent in-app Windows self-updater (`curl.exe`, no browser links).
 - `src/audio/mod.rs` — `AudioEngine` orchestrating separate WASAPI input & output streams and lock-free `rtrb` channels.
-- `src/audio/devices.rs` — `cpal` WASAPI capture/playback callbacks, transport state machine, `ReclaimGarbage` channel.
+- `src/audio/devices/` — `cpal` WASAPI streams: `mod.rs` (device discovery/shared atomics/`ReclaimGarbage`), `input.rs` (capture callback), `output.rs` (playback/transport state machine).
 - `src/audio/mixer.rs` — `MultiTrackMixer`, multi-clip `MixClip` fade curves, −3 dB constant-power mono pan, 8 ms gain smoothing.
 - `src/audio/resampler.rs` — 20 Hz `DcBlocker`, Catmull-Rom `StreamingResampler`, 32-tap Blackman `resample_windowed_sinc`.
-- `src/audio/drums.rs` — Pure-Rust 6-piece synthesized drum machine (3 kits, hi-hat choke, sequencer & timeline bounce).
+- `src/audio/drums/` — Pure-Rust 6-piece drum machine: `pattern.rs` (8 presets/`randomize_smart`), `voices.rs` (3 DSP kits), `mod.rs` (`DrumSynthEngine`/bounce).
 - `src/audio/metronome.rs` — Sample-accurate woodblock click & 4-beat count-in.
 - `src/audio/tuner.rs` — YIN pitch detector for standard guitar tuning (`E2–E4`).
 - `src/audio/calibrate.rs` — 3-second Auto-Sync round-trip latency ping generator & median-consensus detector.
 - `src/audio/import.rs` — Background `.mp3`/`.wav` decoder (`symphonia`) resampled to 48 kHz.
-- `src/ui/` — `egui` UI: `theme.rs` (Dark default / Light toggle), `meter.rs`, `waveform.rs` (markers/ruler/multi-clip lanes), `drums.rs`, `tuner.rs`, `mod.rs`.
+- `src/ui/` — Modular `egui` UI: `mod.rs` (app shell & shortcuts), `title_bar.rs`, `top_bar.rs`, `transport.rs`, `workspace.rs`, `bottom_bar.rs`, `track_card.rs`, `track_actions.rs`, `ruler.rs`, `waveform.rs`, `clip_paint.rs`, `context_menus.rs`, `drag.rs`, `workers.rs`, `modals.rs`, `theme.rs`, `meter.rs`, `drums.rs`, `tuner.rs`.
 
 ## Hard Invariants (Do Not Break)
 - **Zero audio-thread allocations, locks, or drops**: Never use `Mutex`, allocate, or drop `Vec`/`Arc` audio buffers inside WASAPI callbacks. Swap replaced buffers out and send them to the UI thread via `ReclaimGarbage`.
