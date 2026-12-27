@@ -4,6 +4,7 @@ use std::sync::Arc;
 use eframe::egui::Color32;
 
 use crate::audio::drums::DrumPattern;
+use crate::audio::metronome::Metronome;
 use crate::audio::mixer::MixTrack;
 use crate::audio::resampler::INTERNAL_SAMPLE_RATE;
 
@@ -98,6 +99,8 @@ pub struct Track {
     /// Number of samples currently accumulated into the last (partial) peak bin.
     partial_bin_count: usize,
     pub volume: f32,
+    /// Stereo pan (`-1.0` = Left, `0.0` = Center, `+1.0` = Right).
+    pub pan: f32,
     pub muted: bool,
     pub solo: bool,
 }
@@ -118,6 +121,7 @@ impl Track {
             peaks: Vec::new(),
             partial_bin_count: 0,
             volume: 0.85,
+            pan: 0.0,
             muted: false,
             solo: false,
         }
@@ -300,6 +304,7 @@ impl Track {
             samples_l: Arc::new(self.samples.clone()),
             samples_r: self.right_samples.as_ref().map(|r| Arc::new(r.clone())),
             volume: self.volume,
+            pan: self.pan,
             muted: self.muted,
             solo: self.solo,
             excluded_for_record: false,
@@ -330,6 +335,10 @@ pub enum UndoAction {
         track: Track,
         description: String,
     },
+    RemoveAddedTrack {
+        track_id: usize,
+        description: String,
+    },
 }
 
 impl UndoAction {
@@ -338,6 +347,7 @@ impl UndoAction {
             Self::RestoreTrackAudio { description, .. } => description,
             Self::RestoreTrackPlacement { description, .. } => description,
             Self::RestoreDeletedTrack { description, .. } => description,
+            Self::RemoveAddedTrack { description, .. } => description,
         }
     }
 }
@@ -350,6 +360,10 @@ pub struct Project {
     pub count_in_enabled: bool,
     /// Built-in 6-piece drum machine pattern synced live to `bpm`.
     pub drums: DrumPattern,
+    /// A-B practice/jam loop section (1-indexed bars: `loop_start_bar .. loop_end_bar`).
+    pub loop_enabled: bool,
+    pub loop_start_bar: usize,
+    pub loop_end_bar: usize,
     /// When true, dragging/trimming clips snaps to musical beat lines (hold Shift to slide freely).
     pub snap_to_beat: bool,
     /// WASAPI overdub sync compensation in milliseconds (nudges new takes earlier).
@@ -375,6 +389,9 @@ impl Project {
             click_enabled: true,
             count_in_enabled: true,
             drums: DrumPattern::default(),
+            loop_enabled: false,
+            loop_start_bar: 1,
+            loop_end_bar: 5,
             snap_to_beat: true,
             sync_offset_ms: 35,
             tracks: vec![t1, t2],
@@ -388,6 +405,7 @@ impl Project {
     }
 
     /// Reconstruct a loaded `.sb` song cleanly with valid IDs, active track, and color cursor.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_loaded(
         name: String,
         bpm: u16,
@@ -395,6 +413,9 @@ impl Project {
         count_in_enabled: bool,
         sync_offset_ms: u32,
         drums: DrumPattern,
+        loop_enabled: bool,
+        loop_start_bar: usize,
+        loop_end_bar: usize,
         mut tracks: Vec<Track>,
         active_track: usize,
         file_path: PathBuf,
@@ -413,12 +434,17 @@ impl Project {
                 active = g;
             }
         }
+        let ls = loop_start_bar.max(1);
+        let le = loop_end_bar.max(ls + 1);
         Self {
             name,
             bpm: bpm.clamp(60, 180),
             click_enabled,
             count_in_enabled,
             drums,
+            loop_enabled,
+            loop_start_bar: ls,
+            loop_end_bar: le,
             snap_to_beat: true,
             sync_offset_ms: sync_offset_ms.min(150),
             tracks,
@@ -478,6 +504,55 @@ impl Project {
         self.tracks.push(t);
         self.dirty = true;
         self.tracks.len() - 1
+    }
+
+    /// Duplicate a track (placing the copy right after the original clip so building an 8-bar
+    /// song from a 4-bar riff takes one click!). Fully undoable.
+    pub fn duplicate_track(&mut self, index: usize) -> Option<String> {
+        let orig = self.tracks.get(index)?.clone();
+        let id = self.next_id;
+        self.next_id += 1;
+        let color_index = self.color_cursor % TRACK_PALETTE.len();
+        self.color_cursor += 1;
+
+        let orig_name = orig.name.clone();
+        let mut copy = orig;
+        copy.id = id;
+        copy.name = format!("{orig_name} (Copy)");
+        if !copy.is_backing {
+            copy.color_index = color_index;
+            copy.color = palette_color(color_index);
+        }
+        // Place the duplicate right after the original clip so they chain cleanly!
+        if !copy.is_empty() {
+            copy.start_frame = copy.end_frame();
+        }
+        copy.solo = false;
+
+        let insert_at = (index + 1).min(self.tracks.len());
+        self.tracks.insert(insert_at, copy);
+        if !self.tracks[insert_at].is_backing {
+            self.active_track = insert_at;
+        }
+        self.dirty = true;
+        self.push_undo(UndoAction::RemoveAddedTrack {
+            track_id: id,
+            description: format!("duplicate \"{orig_name}\""),
+        });
+        Some(format!(
+            "Duplicated \"{orig_name}\" right after it — drag to move anywhere!"
+        ))
+    }
+
+    /// Convert the 1-indexed bar loop range `(loop_start_bar .. loop_end_bar)` into 48 kHz frames.
+    pub fn loop_frame_range(&self) -> (usize, usize) {
+        let frames_per_bar = (Metronome::frames_per_beat(self.bpm) * 4.0).round() as usize;
+        let start_bar = self.loop_start_bar.max(1);
+        let end_bar = self.loop_end_bar.max(start_bar + 1);
+        (
+            (start_bar - 1) * frames_per_bar,
+            (end_bar - 1) * frames_per_bar,
+        )
     }
 
     /// Guarantee that `active_track` points to a guitar track (not a backing track) before recording.
@@ -632,6 +707,20 @@ impl Project {
                 self.tracks.insert(insert_at, track);
                 if !is_backing {
                     self.active_track = insert_at;
+                }
+                Some(format!("Undid {description}"))
+            }
+            UndoAction::RemoveAddedTrack {
+                track_id,
+                description,
+            } => {
+                if let Some(pos) = self.tracks.iter().position(|t| t.id == track_id) {
+                    if self.tracks.len() > 1 {
+                        self.tracks.remove(pos);
+                        if self.active_track >= self.tracks.len() {
+                            self.active_track = self.tracks.len() - 1;
+                        }
+                    }
                 }
                 Some(format!("Undid {description}"))
             }

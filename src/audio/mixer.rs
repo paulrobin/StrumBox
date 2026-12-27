@@ -18,6 +18,8 @@ pub struct MixTrack {
     pub samples_l: Arc<Vec<f32>>,
     pub samples_r: Option<Arc<Vec<f32>>>,
     pub volume: f32,
+    /// Stereo pan (`-1.0` = Full Left, `0.0` = Center, `+1.0` = Full Right).
+    pub pan: f32,
     pub muted: bool,
     pub solo: bool,
     /// Temporarily excluded from playback (e.g., the track currently being overwritten).
@@ -97,6 +99,17 @@ impl MixTrack {
     }
 }
 
+/// Stereo balance/pan gains (`-1.0` = Left, `0.0` = Center `(1.0, 1.0)`, `+1.0` = Right).
+#[inline]
+pub fn pan_gains(pan: f32) -> (f32, f32) {
+    let p = pan.clamp(-1.0, 1.0);
+    if p < 0.0 {
+        (1.0, 1.0 + p)
+    } else {
+        (1.0 - p, 1.0)
+    }
+}
+
 /// Transparent soft limiter: linear below 0.85, gently saturates toward +/-1.0 above 0.85
 /// so summing multiple guitar tracks + backing track + click never harshly clips on PC speakers.
 #[inline]
@@ -133,9 +146,17 @@ impl MultiTrackMixer {
         self.recompute_meta();
     }
 
-    pub fn update_track_params(&mut self, id: usize, volume: f32, muted: bool, solo: bool) {
+    pub fn update_track_params(
+        &mut self,
+        id: usize,
+        volume: f32,
+        pan: f32,
+        muted: bool,
+        solo: bool,
+    ) {
         if let Some(t) = self.tracks.iter_mut().find(|t| t.id == id) {
             t.volume = volume.clamp(0.0, 1.5);
+            t.pan = pan.clamp(-1.0, 1.0);
             t.muted = muted;
             t.solo = solo;
         }
@@ -180,8 +201,9 @@ impl MultiTrackMixer {
                 continue;
             }
             let (l, r) = t.sample_stereo_at(pos);
-            sum_l += l * t.volume;
-            sum_r += r * t.volume;
+            let (gl, gr) = pan_gains(t.pan);
+            sum_l += l * t.volume * gl;
+            sum_r += r * t.volume * gr;
         }
         (sum_l, sum_r)
     }
@@ -216,6 +238,7 @@ mod tests {
             samples_l: Arc::new(data),
             samples_r: None,
             volume: vol,
+            pan: 0.0,
             muted,
             solo,
             excluded_for_record: false,
@@ -233,6 +256,7 @@ mod tests {
             samples_l: Arc::new(vec![0.3, 0.3]),
             samples_r: Some(Arc::new(vec![-0.2, -0.2])),
             volume: 1.0,
+            pan: 0.0,
             muted: false,
             solo: false,
             excluded_for_record: false,
@@ -251,15 +275,21 @@ mod tests {
         assert!((l2 - 0.7).abs() < 1e-6);
         assert!((r2 - 0.2).abs() < 1e-6);
 
-        mixer.update_track_params(1, 1.0, true, false);
+        mixer.update_track_params(1, 1.0, 0.0, true, false);
         let (lm, rm) = mixer.mix_at_stereo(2.0);
         assert!((lm - 0.3).abs() < 1e-6);
         assert!((rm - (-0.2)).abs() < 1e-6);
 
-        mixer.update_track_params(1, 1.0, false, true);
+        mixer.update_track_params(1, 1.0, 0.0, false, true);
         let (ls, rs) = mixer.mix_at_stereo(2.0);
         assert!((ls - 0.4).abs() < 1e-6);
         assert!((rs - 0.4).abs() < 1e-6);
+
+        // Full left pan silences right channel on mono track 1
+        mixer.update_track_params(1, 1.0, -1.0, false, true);
+        let (pl, pr) = mixer.mix_at_stereo(2.0);
+        assert!((pl - 0.4).abs() < 1e-6);
+        assert!(pr.abs() < 1e-6);
 
         mixer.set_recording_exclude(Some(1));
         let (le, re) = mixer.mix_at_stereo(2.0);
@@ -283,6 +313,7 @@ mod tests {
             samples_l: Arc::new(data),
             samples_r: None,
             volume: 1.0,
+            pan: 0.0,
             muted: false,
             solo: false,
             excluded_for_record: false,

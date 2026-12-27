@@ -8,13 +8,16 @@ A bright, playful, zero-clutter **multi-track guitar recording app for Windows**
   - Auto-detects Focusrite / Scarlett interfaces for guitar input and plays back through your PC speakers.
   - **`In 1` / `In 2` / `Both`** selector records mono guitar cleanly centered out of both speakers.
   - Built-in real-time sample-rate conversion (48 kHz internal engine) and adjustable **Overdub Sync Offset** (`Sync`) for separate input/output WASAPI devices.
-  - Animated 18-segment **Live Guitar Meter** with a friendly clipping reminder.
+  - Animated 18-segment **Live Guitar Meter** with a friendly clipping reminder, plus one-click **Input Mute** and **Speakers Mute** buttons.
+- **Built-In Guitar Tuner**:
+  - Real-time YIN pitch detector (`E2 A2 D3 G3 B3 E4`) with a smooth green/blue/amber needle, `Tune Up ↑` / `Tune Down ↓` hints, and clickable string buttons to hear reference tones.
 - **Simple Multi-Track Recording**:
-  - Color-coded guitar lanes with live-drawing waveforms, Volume sliders, **Mute (`M`)**, **Solo (`S`)**, and a 20-step **Undo** stack (`Ctrl+Z`).
+  - Color-coded guitar lanes with live-drawing waveforms, **Volume** & **Stereo Pan (`L—C—R`)** sliders, **Mute (`M`)**, **Solo (`S`)**, one-click **Duplicate (`Dup`)**, and a 20-step **Undo** stack (`Ctrl+Z`).
   - Simultaneous overdubbing: hear all your other tracks while recording a new layer.
-- **Timeline Editing**:
+- **Timeline Editing & Practice Loops**:
   - Drag clips left/right to arrange your song (**Snap to Beat** or hold `Shift` for free slide).
   - Non-destructive left & right **crop (trim) handles** with smooth 3 ms anti-click edge fades and one-click **`Full`** uncrop.
+  - **A–B Practice Loop** (`Loop: Bar X to Y`) and **Timeline Zoom** (`100%–800%` or `Ctrl + Mouse Wheel`) with pinned track headers.
   - Quick playback navigation: `Space` (Play/Stop), `Left` / `Right` arrows (skip 1 bar), `Up` arrow (jump to Bar 1).
 - **Metronome, Count-In & Backing Tracks**:
   - Sample-accurate woodblock metronome (`60–180 BPM`) with a big visual **`1 → 2 → 3 → 4`** count-in overlay.

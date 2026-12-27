@@ -4,6 +4,7 @@ pub mod import;
 pub mod metronome;
 pub mod mixer;
 pub mod resampler;
+pub mod tuner;
 
 use std::sync::{atomic::Ordering, Arc};
 
@@ -20,6 +21,7 @@ use resampler::{InputChannelMode, INTERNAL_SAMPLE_RATE};
 
 /// Capacity of the lock-free recording ring buffer (~4 seconds at 48 kHz).
 const RECORD_RING_CAPACITY: usize = 48_000 * 4;
+const TUNER_RING_CAPACITY: usize = 16_384;
 const CMD_RING_CAPACITY: usize = 128;
 
 /// High-level Windows WASAPI audio engine owning separate input (Scarlett 2i2)
@@ -43,6 +45,7 @@ pub struct AudioEngine {
     _output_stream: Option<cpal::Stream>,
 
     record_rx: Option<Consumer<f32>>,
+    tuner_rx: Option<Consumer<f32>>,
     cmd_tx: Option<Producer<OutputCommand>>,
 
     /// Leading samples to drop at the start of a newly recorded take to compensate
@@ -72,6 +75,7 @@ impl AudioEngine {
             _input_stream: None,
             _output_stream: None,
             record_rx: None,
+            tuner_rx: None,
             cmd_tx: None,
             record_skip_remaining: 0,
             input_rate: None,
@@ -161,6 +165,26 @@ impl AudioEngine {
             .store(mode.to_u8(), Ordering::Relaxed);
     }
 
+    pub fn is_input_muted(&self) -> bool {
+        self.input_shared.input_muted.load(Ordering::Relaxed)
+    }
+
+    pub fn set_input_muted(&self, muted: bool) {
+        self.input_shared
+            .input_muted
+            .store(muted, Ordering::Relaxed);
+    }
+
+    pub fn is_output_muted(&self) -> bool {
+        self.output_shared.output_muted.load(Ordering::Relaxed)
+    }
+
+    pub fn set_output_muted(&self, muted: bool) {
+        self.output_shared
+            .output_muted
+            .store(muted, Ordering::Relaxed);
+    }
+
     pub fn set_metronome(&mut self, enabled: bool, bpm: u16) {
         self.click_enabled = enabled;
         self.bpm = bpm.clamp(40, 240);
@@ -192,6 +216,41 @@ impl AudioEngine {
             voice,
             gain: gain.clamp(0.1, 1.4),
         });
+    }
+
+    /// Play a gentle plucked reference note through PC speakers (for tuning by ear).
+    pub fn play_reference_tone(&mut self, freq_hz: f32) {
+        self.send_output_cmd(OutputCommand::PlayRefTone(freq_hz));
+    }
+
+    /// Configure A-B section looping on the WASAPI output thread.
+    pub fn set_loop(&mut self, enabled: bool, start_frame: usize, end_frame: usize) {
+        self.send_output_cmd(OutputCommand::SetLoop {
+            enabled,
+            start_frame,
+            end_frame,
+        });
+    }
+
+    /// Enable or disable pushing live 48 kHz guitar samples into the tuner ring buffer.
+    pub fn set_tuner_enabled(&mut self, enabled: bool) {
+        self.input_shared
+            .tuner_enabled
+            .store(enabled, Ordering::Relaxed);
+        if !enabled {
+            if let Some(rx) = &mut self.tuner_rx {
+                while rx.pop().is_ok() {}
+            }
+        }
+    }
+
+    /// Drain live 48 kHz mono guitar samples for pitch detection in the Tuner popup.
+    pub fn drain_tuner_samples(&mut self, out: &mut Vec<f32>) {
+        if let Some(rx) = &mut self.tuner_rx {
+            while let Ok(s) = rx.pop() {
+                out.push(s);
+            }
+        }
     }
 
     /// Current playing drum step (`0..32`), or `None` when stopped/idle.
@@ -261,11 +320,19 @@ impl AudioEngine {
         self.send_output_cmd(OutputCommand::LoadMix(tracks));
     }
 
-    /// Live-update a single track's volume, mute, or solo without reloading sample buffers.
-    pub fn update_track_mix(&mut self, id: usize, volume: f32, muted: bool, solo: bool) {
+    /// Live-update a single track's volume, stereo pan, mute, or solo without reloading sample buffers.
+    pub fn update_track_mix(
+        &mut self,
+        id: usize,
+        volume: f32,
+        pan: f32,
+        muted: bool,
+        solo: bool,
+    ) {
         self.send_output_cmd(OutputCommand::UpdateTrack {
             id,
             volume,
+            pan,
             muted,
             solo,
         });
@@ -367,6 +434,7 @@ impl AudioEngine {
     fn rebuild_input_stream(&mut self) {
         self._input_stream = None;
         self.record_rx = None;
+        self.tuner_rx = None;
         self.input_rate = None;
 
         let Some(idx) = self.selected_input else {
@@ -378,10 +446,12 @@ impl AudioEngine {
         };
 
         let (tx, rx) = RingBuffer::new(RECORD_RING_CAPACITY);
-        match start_input_stream(dev, Arc::clone(&self.input_shared), tx) {
+        let (tuner_tx, tuner_rx) = RingBuffer::new(TUNER_RING_CAPACITY);
+        match start_input_stream(dev, Arc::clone(&self.input_shared), tx, tuner_tx) {
             Ok((stream, rate, _ch)) => {
                 self._input_stream = Some(stream);
                 self.record_rx = Some(rx);
+                self.tuner_rx = Some(tuner_rx);
                 self.input_rate = Some(rate);
             }
             Err(e) => {

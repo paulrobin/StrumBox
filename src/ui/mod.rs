@@ -1,6 +1,7 @@
 pub mod drums;
 pub mod meter;
 pub mod theme;
+pub mod tuner;
 pub mod waveform;
 
 use std::path::PathBuf;
@@ -22,9 +23,11 @@ use crate::storage::{
 
 use drums::DrumDrawerState;
 use meter::LevelMeterState;
+use tuner::TunerUiState;
 use waveform::{ClipDragKind, TimelineScale};
 
-const TRACK_HEADER_WIDTH: f32 = 258.0;
+const TRACK_HEADER_WIDTH: f32 = 278.0;
+const TRACK_ROW_HEIGHT: f32 = 104.0;
 
 enum WorkerJob {
     Import(Receiver<Result<ImportedAudio, String>>),
@@ -61,6 +64,7 @@ pub struct StrumBoxApp {
     project: Project,
     meter: LevelMeterState,
     incoming_scratch: Vec<f32>,
+    tuner_scratch: Vec<f32>,
     status_notice: Option<String>,
     mix_dirty: bool,
     show_sync_window: bool,
@@ -77,6 +81,10 @@ pub struct StrumBoxApp {
     /// Collapsible bottom Drum Machine drawer state.
     show_drums_drawer: bool,
     drum_drawer: DrumDrawerState,
+    /// Floating Guitar Tuner popup state.
+    tuner: TunerUiState,
+    /// Horizontal timeline zoom multiplier (`1.0` = fit all, up to `8.0` zoomed in).
+    timeline_zoom: f32,
     /// Last viewport window title sent to Windows so we only send updates when it changes.
     last_window_title: String,
 }
@@ -107,12 +115,15 @@ impl StrumBoxApp {
 
         let mut audio = AudioEngine::new(project.click_enabled, project.bpm, project.drums.clone());
         audio.load_mix(project.build_mix_snapshot());
+        let (ls, le) = project.loop_frame_range();
+        audio.set_loop(project.loop_enabled, ls, le);
 
         Self {
             audio,
             project,
             meter: LevelMeterState::new(),
             incoming_scratch: Vec::with_capacity(4096),
+            tuner_scratch: Vec::with_capacity(4096),
             status_notice,
             mix_dirty: false,
             show_sync_window: false,
@@ -123,6 +134,8 @@ impl StrumBoxApp {
             clip_drag: None,
             show_drums_drawer: false,
             drum_drawer,
+            tuner: TunerUiState::new(),
+            timeline_zoom: 1.0,
             last_window_title: String::new(),
         }
     }
@@ -146,6 +159,17 @@ impl StrumBoxApp {
         format!("Bar {bar}.{beat}")
     }
 
+    fn format_pan(pan: f32) -> String {
+        let pct = (pan * 100.0).round() as i32;
+        if pct.abs() < 3 {
+            "C".to_string()
+        } else if pct < 0 {
+            format!("L{}", -pct)
+        } else {
+            format!("R{pct}")
+        }
+    }
+
     fn snap_frame(frame: usize, bpm: u16, subdivisions_per_beat: f64) -> usize {
         let step = (Metronome::frames_per_beat(bpm) / subdivisions_per_beat.max(1.0)).max(1.0);
         ((frame as f64 / step).round() * step).max(0.0) as usize
@@ -160,6 +184,12 @@ impl StrumBoxApp {
     fn sync_metronome_to_audio(&mut self) {
         self.audio
             .set_metronome(self.project.click_enabled, self.project.bpm);
+        self.sync_loop_to_audio();
+    }
+
+    fn sync_loop_to_audio(&mut self) {
+        let (ls, le) = self.project.loop_frame_range();
+        self.audio.set_loop(self.project.loop_enabled, ls, le);
     }
 
     fn sync_drums_to_audio(&mut self) {
@@ -177,8 +207,8 @@ impl StrumBoxApp {
             self.project.drums.kit.label(),
             bars
         );
-        self.project.add_drum_audio_track(track_name.clone(), left, right);
-        // Turn live loop OFF so it doesn't double-play alongside the new timeline track!
+        self.project
+            .add_drum_audio_track(track_name.clone(), left, right);
         self.project.drums.enabled = false;
         self.sync_drums_to_audio();
         self.mix_dirty = true;
@@ -225,7 +255,8 @@ impl StrumBoxApp {
         };
 
         let pointer_down = ctx.input(|i| i.pointer.primary_down());
-        let pointer_x = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()).map(|p| p.x));
+        let pointer_x =
+            ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()).map(|p| p.x));
         let shift_held = ctx.input(|i| i.modifiers.shift);
         let do_snap = self.project.snap_to_beat && !shift_held;
         let bpm = self.project.bpm;
@@ -246,7 +277,8 @@ impl StrumBoxApp {
 
                 match drag.kind {
                     ClipDragKind::Move => {
-                        let raw_start = (drag.orig_start_frame as i64 + delta_frames).max(0) as usize;
+                        let raw_start =
+                            (drag.orig_start_frame as i64 + delta_frames).max(0) as usize;
                         let new_start = if do_snap {
                             Self::snap_frame(raw_start, bpm, 1.0)
                         } else {
@@ -257,10 +289,12 @@ impl StrumBoxApp {
                     }
                     ClipDragKind::TrimLeft => {
                         let max_trim_start = orig_end.saturating_sub(min_len);
-                        if delta_frames < 0 && drag.orig_start_frame == 0 && drag.orig_trim_start > 0
+                        if delta_frames < 0
+                            && drag.orig_start_frame == 0
+                            && drag.orig_trim_start > 0
                         {
-                            // Allow un-trimming even when the clip is already parked at Bar 1.
-                            let new_trim = (drag.orig_trim_start as i64 + delta_frames).max(0) as usize;
+                            let new_trim =
+                                (drag.orig_trim_start as i64 + delta_frames).max(0) as usize;
                             track.trim_start = new_trim.min(max_trim_start);
                             track.start_frame = 0;
                             drag.guide_frame = Some(0);
@@ -273,10 +307,10 @@ impl StrumBoxApp {
                                 raw_left
                             };
                             let mut applied = target_left as i64 - drag.orig_start_frame as i64;
-                            // Clamp so trim_start stays in 0..=max_trim_start and start_frame >= 0.
                             let min_delta =
                                 -(drag.orig_trim_start.min(drag.orig_start_frame) as i64);
-                            let max_delta = (max_trim_start as i64) - (drag.orig_trim_start as i64);
+                            let max_delta =
+                                (max_trim_start as i64) - (drag.orig_trim_start as i64);
                             applied = applied.clamp(min_delta, max_delta);
 
                             track.trim_start = (drag.orig_trim_start as i64 + applied) as usize;
@@ -309,55 +343,56 @@ impl StrumBoxApp {
         }
 
         if pointer_down {
-            // Keep dragging smoothly across frames.
             self.clip_drag = Some(drag);
-        } else {
-            // Mouse released -> commit Undo entry & update audio engine if anything changed!
-            if drag.track_idx < self.project.tracks.len()
-                && self.project.tracks[drag.track_idx].id == drag.track_id
-            {
-                let t = &self.project.tracks[drag.track_idx];
-                let changed = t.start_frame != drag.orig_start_frame
-                    || t.trim_start != drag.orig_trim_start
-                    || t.trim_end != drag.orig_trim_end;
+        } else if drag.track_idx < self.project.tracks.len()
+            && self.project.tracks[drag.track_idx].id == drag.track_id
+        {
+            let t = &self.project.tracks[drag.track_idx];
+            let changed = t.start_frame != drag.orig_start_frame
+                || t.trim_start != drag.orig_trim_start
+                || t.trim_end != drag.orig_trim_end;
 
-                if changed {
-                    let t_name = t.name.clone();
-                    let new_start = t.start_frame;
-                    let new_dur = t.duration_seconds();
-                    let desc = match drag.kind {
-                        ClipDragKind::Move => format!("move \"{t_name}\""),
-                        ClipDragKind::TrimLeft | ClipDragKind::TrimRight => {
-                            format!("crop \"{t_name}\"")
-                        }
-                    };
-                    self.project.push_placement_undo(
-                        drag.track_id,
-                        drag.orig_start_frame,
-                        drag.orig_trim_start,
-                        drag.orig_trim_end,
-                        desc,
-                    );
-                    self.project.dirty = true;
-                    self.mix_dirty = true;
-                    self.sync_mix_to_audio();
+            if changed {
+                let t_name = t.name.clone();
+                let new_start = t.start_frame;
+                let new_dur = t.duration_seconds();
+                let desc = match drag.kind {
+                    ClipDragKind::Move => format!("move \"{t_name}\""),
+                    ClipDragKind::TrimLeft | ClipDragKind::TrimRight => {
+                        format!("crop \"{t_name}\"")
+                    }
+                };
+                self.project.push_placement_undo(
+                    drag.track_id,
+                    drag.orig_start_frame,
+                    drag.orig_trim_start,
+                    drag.orig_trim_end,
+                    desc,
+                );
+                self.project.dirty = true;
+                self.mix_dirty = true;
+                self.sync_mix_to_audio();
 
-                    self.status_notice = Some(match drag.kind {
-                        ClipDragKind::Move => format!(
-                            "Moved \"{t_name}\" to {}",
-                            self.format_bar_beat(new_start)
-                        ),
-                        ClipDragKind::TrimLeft | ClipDragKind::TrimRight => {
-                            format!("Cropped \"{t_name}\" (now {new_dur:.1}s)")
-                        }
-                    });
-                }
+                self.status_notice = Some(match drag.kind {
+                    ClipDragKind::Move => format!(
+                        "Moved \"{t_name}\" to {}",
+                        self.format_bar_beat(new_start)
+                    ),
+                    ClipDragKind::TrimLeft | ClipDragKind::TrimRight => {
+                        format!("Cropped \"{t_name}\" (now {new_dur:.1}s)")
+                    }
+                });
             }
         }
     }
 
     fn start_recording(&mut self) {
         if self.is_worker_busy() {
+            return;
+        }
+        if self.audio.is_input_muted() {
+            self.status_notice =
+                Some("Guitar Input is Muted — unmute it before recording!".into());
             return;
         }
         self.clip_drag = None;
@@ -457,7 +492,10 @@ impl StrumBoxApp {
             return;
         }
         self.status_notice = None;
-        if !self.project.has_any_audio() && !self.project.drums.enabled {
+        let can_play = self.project.has_any_audio()
+            || self.project.drums.enabled
+            || (self.project.loop_enabled && self.project.click_enabled);
+        if !can_play {
             self.status_notice =
                 Some("Record guitar, import a backing track, or turn on Drums first!".into());
             return;
@@ -468,7 +506,7 @@ impl StrumBoxApp {
             self.sync_mix_to_audio();
         }
         let total = self.project.total_frames();
-        if total > 0 && self.audio.playhead_frames() >= total {
+        if !self.project.loop_enabled && total > 0 && self.audio.playhead_frames() >= total {
             self.audio.seek_playback(0);
         }
         if let Err(e) = self.audio.start_playback() {
@@ -515,6 +553,7 @@ impl StrumBoxApp {
         self.stop_all();
         self.project = Project::new();
         self.drum_drawer = DrumDrawerState::new();
+        self.timeline_zoom = 1.0;
         self.sync_metronome_to_audio();
         self.sync_drums_to_audio();
         self.sync_mix_to_audio();
@@ -763,6 +802,7 @@ impl StrumBoxApp {
                     self.project = loaded;
                     self.drum_drawer = DrumDrawerState::new();
                     self.drum_drawer.preset_label = "Saved Beat".to_string();
+                    self.timeline_zoom = 1.0;
                     self.sync_metronome_to_audio();
                     self.sync_drums_to_audio();
                     self.sync_mix_to_audio();
@@ -812,13 +852,15 @@ impl StrumBoxApp {
     fn show_top_gear_bar(&mut self, ui: &mut egui::Ui) {
         let busy =
             self.audio.is_recording() || self.audio.is_counting_in() || self.is_worker_busy();
+        let input_muted = self.audio.is_input_muted();
+        let output_muted = self.audio.is_output_muted();
 
         egui::Frame::new()
             .fill(theme::CARD_BG)
             .stroke(Stroke::new(1.0_f32, theme::LIGHT_BORDER))
             .inner_margin(egui::Margin::symmetric(18, 10))
             .show(ui, |ui| {
-                // Row 1: Brand + Song Actions (New, Open, Save, + Backing Track, Export .WAV)
+                // Row 1: Brand + Tuner + Song Actions (New, Open, Save, + Backing Track, Export .WAV)
                 ui.horizontal_wrapped(|ui| {
                     let (badge_rect, _) =
                         ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
@@ -873,7 +915,7 @@ impl StrumBoxApp {
                         )
                         .fill(Color32::from_rgb(0x25, 0x63, 0xEB))
                         .corner_radius(CornerRadius::same(10))
-                        .min_size(egui::vec2(98.0, 30.0));
+                        .min_size(egui::vec2(96.0, 30.0));
                         if ui
                             .add_enabled(!busy, export_btn)
                             .on_hover_text("Mix all audible tracks into a playable stereo .WAV song")
@@ -891,13 +933,45 @@ impl StrumBoxApp {
                         .fill(Color32::from_rgb(0xEC, 0xFD, 0xF5))
                         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x6E, 0xE7, 0xB7)))
                         .corner_radius(CornerRadius::same(10))
-                        .min_size(egui::vec2(118.0, 30.0));
+                        .min_size(egui::vec2(116.0, 30.0));
                         if ui
                             .add_enabled(!busy, backing_btn)
-                            .on_hover_text("Import an .MP3 or .WAV drum beat / song to play along with")
+                            .on_hover_text(
+                                "Import an .MP3 or .WAV drum beat / song to play along with",
+                            )
                             .clicked()
                         {
                             self.open_backing_track_dialog();
+                        }
+
+                        // Built-In Guitar Tuner button!
+                        let tuner_btn = egui::Button::new(
+                            RichText::new(if self.tuner.open { "Tuner: ON" } else { "Tuner" })
+                                .size(12.5)
+                                .strong()
+                                .color(if self.tuner.open {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgb(0x0F, 0x76, 0x6E)
+                                }),
+                        )
+                        .fill(if self.tuner.open {
+                            Color32::from_rgb(0x0D, 0x94, 0x88)
+                        } else {
+                            Color32::from_rgb(0xCC, 0xFB, 0xF1)
+                        })
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x5E, 0xEA, 0xD4)))
+                        .corner_radius(CornerRadius::same(10))
+                        .min_size(egui::vec2(72.0, 30.0));
+                        if ui
+                            .add(tuner_btn)
+                            .on_hover_text("Open the built-in Guitar Tuner (E A D G B E)")
+                            .clicked()
+                        {
+                            self.tuner.open = !self.tuner.open;
+                            if !self.tuner.open {
+                                self.tuner.clear();
+                            }
                         }
 
                         let save_label = if self.project.dirty { "Save *" } else { "Save" };
@@ -909,7 +983,7 @@ impl StrumBoxApp {
                         )
                         .fill(theme::SUBTLE_BG)
                         .corner_radius(CornerRadius::same(10))
-                        .min_size(egui::vec2(62.0, 30.0));
+                        .min_size(egui::vec2(60.0, 30.0));
                         if ui
                             .add_enabled(!busy, save_btn)
                             .on_hover_text(
@@ -928,7 +1002,7 @@ impl StrumBoxApp {
                         )
                         .fill(theme::SUBTLE_BG)
                         .corner_radius(CornerRadius::same(10))
-                        .min_size(egui::vec2(58.0, 30.0));
+                        .min_size(egui::vec2(56.0, 30.0));
                         if ui
                             .add_enabled(!busy, open_btn)
                             .on_hover_text("Open a saved .sb song (Ctrl+O)")
@@ -945,7 +1019,7 @@ impl StrumBoxApp {
                         )
                         .fill(theme::SUBTLE_BG)
                         .corner_radius(CornerRadius::same(10))
-                        .min_size(egui::vec2(52.0, 30.0));
+                        .min_size(egui::vec2(50.0, 30.0));
                         if ui
                             .add_enabled(!busy, new_btn)
                             .on_hover_text("Start a fresh blank song")
@@ -958,7 +1032,7 @@ impl StrumBoxApp {
 
                 ui.add_space(8.0);
 
-                // Row 2: Guitar Input Picker + In1/In2/Both + Speakers Picker + Live Meter
+                // Row 2: Guitar Input Card (with Mute!) + Speakers Card (with Mute!) + Live Meter
                 let in_infos = self.audio.input_device_infos();
                 let out_infos = self.audio.output_device_infos();
                 let sel_in = self.audio.selected_input_index();
@@ -969,7 +1043,14 @@ impl StrumBoxApp {
                     // Guitar Input Card
                     egui::Frame::new()
                         .fill(theme::CANVAS_BG)
-                        .stroke(Stroke::new(1.0_f32, theme::LIGHT_BORDER))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if input_muted {
+                                theme::CLIP_BORDER
+                            } else {
+                                theme::LIGHT_BORDER
+                            },
+                        ))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
@@ -985,13 +1066,40 @@ impl StrumBoxApp {
                                         if in_infos.get(idx).map(|d| d.is_focusrite).unwrap_or(false)
                                         {
                                             ui.label(
-                                                RichText::new("Focusrite detected!")
+                                                RichText::new("Focusrite")
                                                     .size(11.5)
                                                     .strong()
                                                     .color(Color32::from_rgb(0x04, 0x78, 0x57)),
                                             );
                                         }
                                     }
+
+                                    // Input Mute button!
+                                    let in_mute_btn = egui::Button::new(
+                                        RichText::new(if input_muted { "Muted" } else { "Mute" })
+                                            .size(11.0)
+                                            .strong()
+                                            .color(if input_muted {
+                                                Color32::WHITE
+                                            } else {
+                                                theme::TEXT_SECONDARY
+                                            }),
+                                    )
+                                    .fill(if input_muted {
+                                        theme::RECORD_RED
+                                    } else {
+                                        theme::SUBTLE_BG
+                                    })
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(egui::vec2(48.0, 20.0));
+                                    if ui
+                                        .add(in_mute_btn)
+                                        .on_hover_text("Mute / unmute the guitar input signal")
+                                        .clicked()
+                                    {
+                                        self.audio.set_input_muted(!input_muted);
+                                    }
+
                                     if ui
                                         .add_enabled(
                                             !busy,
@@ -1092,20 +1200,56 @@ impl StrumBoxApp {
                             });
                         });
 
-                    // Speakers Output Card
+                    // Speakers Output Card (with Playback Mute!)
                     egui::Frame::new()
                         .fill(theme::CANVAS_BG)
-                        .stroke(Stroke::new(1.0_f32, theme::LIGHT_BORDER))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if output_muted {
+                                theme::CLIP_BORDER
+                            } else {
+                                theme::LIGHT_BORDER
+                            },
+                        ))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new("Speakers (Playback)")
-                                        .size(12.0)
-                                        .strong()
-                                        .color(theme::TEXT_MUTED),
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Speakers (Playback)")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(theme::TEXT_MUTED),
+                                    );
+
+                                    // Master Playback Mute button!
+                                    let out_mute_btn = egui::Button::new(
+                                        RichText::new(if output_muted { "Muted" } else { "Mute" })
+                                            .size(11.0)
+                                            .strong()
+                                            .color(if output_muted {
+                                                Color32::WHITE
+                                            } else {
+                                                theme::TEXT_SECONDARY
+                                            }),
+                                    )
+                                    .fill(if output_muted {
+                                        theme::RECORD_RED
+                                    } else {
+                                        theme::SUBTLE_BG
+                                    })
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(egui::vec2(48.0, 20.0));
+                                    if ui
+                                        .add(out_mute_btn)
+                                        .on_hover_text("Mute / unmute all speaker playback")
+                                        .clicked()
+                                    {
+                                        self.audio.set_output_muted(!output_muted);
+                                    }
+                                });
+
                                 let selected_out_name = sel_out
                                     .and_then(|i| out_infos.get(i))
                                     .map(|d| d.name.as_str())
@@ -1137,27 +1281,36 @@ impl StrumBoxApp {
                                     }
                                 }
                                 ui.add_space(4.0);
-                                let rate_str = format!(
-                                    "In: {}  •  Out: {}",
-                                    self.audio
-                                        .input_rate
-                                        .map(|r| format!("{:.1}k", r as f32 / 1000.0))
-                                        .unwrap_or_else(|| "—".into()),
-                                    self.audio
-                                        .output_rate
-                                        .map(|r| format!("{:.1}k", r as f32 / 1000.0))
-                                        .unwrap_or_else(|| "—".into()),
-                                );
+                                let rate_str = if output_muted {
+                                    "Speakers muted — click Muted to unmute".to_string()
+                                } else {
+                                    format!(
+                                        "In: {}  •  Out: {}",
+                                        self.audio
+                                            .input_rate
+                                            .map(|r| format!("{:.1}k", r as f32 / 1000.0))
+                                            .unwrap_or_else(|| "—".into()),
+                                        self.audio
+                                            .output_rate
+                                            .map(|r| format!("{:.1}k", r as f32 / 1000.0))
+                                            .unwrap_or_else(|| "—".into()),
+                                    )
+                                };
                                 ui.label(
                                     RichText::new(rate_str)
                                         .size(11.5)
-                                        .color(theme::TEXT_MUTED),
+                                        .color(if output_muted {
+                                            theme::CLIP_TEXT
+                                        } else {
+                                            theme::TEXT_MUTED
+                                        }),
                                 );
                             });
                         });
 
                     // Live Guitar Input Meter
-                    self.meter.show(ui, self.audio.input_rate.is_some());
+                    self.meter
+                        .show(ui, self.audio.input_rate.is_some() && !input_muted);
                 });
             });
     }
@@ -1185,10 +1338,10 @@ impl StrumBoxApp {
                     )
                     .fill(theme::SUBTLE_BG)
                     .corner_radius(CornerRadius::same(14))
-                    .min_size(egui::vec2(46.0, 42.0));
+                    .min_size(egui::vec2(44.0, 40.0));
                     if ui
                         .add_enabled(!busy, rewind_btn)
-                        .on_hover_text("Rewind to Bar 1")
+                        .on_hover_text("Rewind to Bar 1 (Up Arrow)")
                         .clicked()
                     {
                         self.audio.seek_playback(0);
@@ -1198,7 +1351,7 @@ impl StrumBoxApp {
                     let play_label = if is_playing { "Playing" } else { "Play" };
                     let play_btn = egui::Button::new(
                         RichText::new(play_label)
-                            .size(15.0)
+                            .size(14.5)
                             .strong()
                             .color(Color32::WHITE),
                     )
@@ -1208,7 +1361,7 @@ impl StrumBoxApp {
                         theme::PLAY_GREEN
                     })
                     .corner_radius(CornerRadius::same(14))
-                    .min_size(egui::vec2(88.0, 42.0));
+                    .min_size(egui::vec2(82.0, 40.0));
                     if ui
                         .add_enabled(!busy, play_btn)
                         .on_hover_text("Play all audible tracks (Space)")
@@ -1231,7 +1384,7 @@ impl StrumBoxApp {
                     };
                     let rec_btn = egui::Button::new(
                         RichText::new(rec_label)
-                            .size(15.0)
+                            .size(14.5)
                             .strong()
                             .color(Color32::WHITE),
                     )
@@ -1241,7 +1394,7 @@ impl StrumBoxApp {
                         theme::RECORD_RED
                     })
                     .corner_radius(CornerRadius::same(14))
-                    .min_size(egui::vec2(110.0, 42.0));
+                    .min_size(egui::vec2(104.0, 40.0));
                     if ui
                         .add_enabled(!self.is_worker_busy(), rec_btn)
                         .on_hover_text("Record on the highlighted guitar lane")
@@ -1257,18 +1410,18 @@ impl StrumBoxApp {
                     // Stop button
                     let stop_btn = egui::Button::new(
                         RichText::new("■ Stop")
-                            .size(14.0)
+                            .size(13.5)
                             .strong()
                             .color(Color32::WHITE),
                     )
                     .fill(theme::STOP_SLATE)
                     .corner_radius(CornerRadius::same(14))
-                    .min_size(egui::vec2(74.0, 42.0));
+                    .min_size(egui::vec2(70.0, 40.0));
                     if ui.add(stop_btn).clicked() {
                         self.stop_all();
                     }
 
-                    // Undo Last Action button
+                    // Undo button
                     let can_undo = self.project.can_undo() && !busy;
                     let undo_tip = self
                         .project
@@ -1277,7 +1430,7 @@ impl StrumBoxApp {
                         .unwrap_or_else(|| "Nothing to undo yet".into());
                     let undo_btn = egui::Button::new(
                         RichText::new("Undo")
-                            .size(13.0)
+                            .size(12.5)
                             .strong()
                             .color(if can_undo {
                                 theme::TEXT_PRIMARY
@@ -1287,7 +1440,7 @@ impl StrumBoxApp {
                     )
                     .fill(theme::SUBTLE_BG)
                     .corner_radius(CornerRadius::same(14))
-                    .min_size(egui::vec2(58.0, 42.0));
+                    .min_size(egui::vec2(54.0, 40.0));
                     if ui
                         .add_enabled(can_undo, undo_btn)
                         .on_hover_text(undo_tip)
@@ -1300,24 +1453,24 @@ impl StrumBoxApp {
                     egui::Frame::new()
                         .fill(theme::READOUT_BG)
                         .corner_radius(CornerRadius::same(14))
-                        .inner_margin(egui::Margin::symmetric(12, 9))
+                        .inner_margin(egui::Margin::symmetric(11, 8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(Self::format_time(display_frames))
-                                        .size(14.5)
+                                        .size(14.0)
                                         .monospace()
                                         .strong()
                                         .color(theme::READOUT_CYAN),
                                 );
                                 ui.label(
                                     RichText::new("•")
-                                        .size(14.5)
+                                        .size(14.0)
                                         .color(theme::TEXT_MUTED),
                                 );
                                 ui.label(
                                     RichText::new(self.format_bar_beat(display_frames))
-                                        .size(14.5)
+                                        .size(14.0)
                                         .monospace()
                                         .strong()
                                         .color(theme::READOUT_YELLOW),
@@ -1337,8 +1490,10 @@ impl StrumBoxApp {
                                 {
                                     let fpb = Metronome::frames_per_beat(self.project.bpm);
                                     let beat_frac = (display_frames as f64 % fpb) / fpb;
-                                    let beat_num =
-                                        Metronome::beat_in_bar(display_frames as f64, self.project.bpm);
+                                    let beat_num = Metronome::beat_in_bar(
+                                        display_frames as f64,
+                                        self.project.bpm,
+                                    );
                                     if beat_frac < 0.25 {
                                         if beat_num == 1 {
                                             theme::READOUT_YELLOW
@@ -1356,7 +1511,7 @@ impl StrumBoxApp {
                             });
                         });
 
-                    // Metronome Click ON/OFF pill
+                    // Metronome Click ON/OFF
                     let click_on = self.project.click_enabled;
                     let click_btn = egui::Button::new(
                         RichText::new(if click_on { "Click: ON" } else { "Click: OFF" })
@@ -1382,7 +1537,7 @@ impl StrumBoxApp {
                         },
                     ))
                     .corner_radius(CornerRadius::same(10))
-                    .min_size(egui::vec2(78.0, 34.0));
+                    .min_size(egui::vec2(74.0, 32.0));
                     if ui
                         .add(click_btn)
                         .on_hover_text("Toggle the steady metronome click during Play & Record")
@@ -1393,7 +1548,7 @@ impl StrumBoxApp {
                         self.sync_metronome_to_audio();
                     }
 
-                    // BPM Stepper (- | 100 BPM | +)
+                    // BPM Stepper
                     let mut bpm_changed = false;
                     egui::Frame::new()
                         .fill(theme::CARD_BG)
@@ -1405,10 +1560,10 @@ impl StrumBoxApp {
                                 ui.spacing_mut().item_spacing.x = 2.0;
                                 if ui
                                     .add(
-                                        egui::Button::new(RichText::new("-").size(14.0).strong())
+                                        egui::Button::new(RichText::new("-").size(13.5).strong())
                                             .fill(theme::SUBTLE_BG)
                                             .corner_radius(CornerRadius::same(7))
-                                            .min_size(egui::vec2(24.0, 28.0)),
+                                            .min_size(egui::vec2(22.0, 26.0)),
                                     )
                                     .on_hover_text("Slower (-5 BPM)")
                                     .clicked()
@@ -1431,10 +1586,10 @@ impl StrumBoxApp {
 
                                 if ui
                                     .add(
-                                        egui::Button::new(RichText::new("+").size(14.0).strong())
+                                        egui::Button::new(RichText::new("+").size(13.5).strong())
                                             .fill(theme::SUBTLE_BG)
                                             .corner_radius(CornerRadius::same(7))
-                                            .min_size(egui::vec2(24.0, 28.0)),
+                                            .min_size(egui::vec2(22.0, 26.0)),
                                     )
                                     .on_hover_text("Faster (+5 BPM)")
                                     .clicked()
@@ -1449,10 +1604,10 @@ impl StrumBoxApp {
                         self.sync_metronome_to_audio();
                     }
 
-                    // 4-Beat Count-In Toggle Pill
+                    // 4-Beat Count-In Toggle
                     let ci_on = self.project.count_in_enabled;
                     let ci_btn = egui::Button::new(
-                        RichText::new(if ci_on { "Count-In: ON" } else { "Count-In: OFF" })
+                        RichText::new(if ci_on { "Count-In" } else { "No Count" })
                             .size(12.0)
                             .strong()
                             .color(if ci_on {
@@ -1475,7 +1630,7 @@ impl StrumBoxApp {
                         },
                     ))
                     .corner_radius(CornerRadius::same(10))
-                    .min_size(egui::vec2(98.0, 34.0));
+                    .min_size(egui::vec2(74.0, 32.0));
                     if ui
                         .add(ci_btn)
                         .on_hover_text("Plays 4 beats (1 - 2 - 3 - 4!) before recording starts")
@@ -1485,10 +1640,93 @@ impl StrumBoxApp {
                         self.project.dirty = true;
                     }
 
-                    // Snap-to-Beat Toggle Pill (Milestone 5)
+                    // A-B Loop Section Toggle + Bar Range Steppers!
+                    let loop_on = self.project.loop_enabled;
+                    let mut loop_changed = false;
+                    let loop_btn = egui::Button::new(
+                        RichText::new(if loop_on { "Loop: ON" } else { "Loop" })
+                            .size(12.0)
+                            .strong()
+                            .color(if loop_on {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(0x04, 0x78, 0x57)
+                            }),
+                    )
+                    .fill(if loop_on {
+                        theme::PLAY_GREEN
+                    } else {
+                        Color32::from_rgb(0xEC, 0xFD, 0xF5)
+                    })
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x6E, 0xE7, 0xB7)))
+                    .corner_radius(CornerRadius::same(10))
+                    .min_size(egui::vec2(68.0, 32.0));
+                    if ui
+                        .add(loop_btn)
+                        .on_hover_text("Loop a section of bars endlessly to practice solos or jam!")
+                        .clicked()
+                    {
+                        self.project.loop_enabled = !self.project.loop_enabled;
+                        loop_changed = true;
+                    }
+
+                    if self.project.loop_enabled {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(0xEC, 0xFD, 0xF5))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x6E, 0xE7, 0xB7)))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(6, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let prev_s = self.project.loop_start_bar;
+                                    let prev_e = self.project.loop_end_bar;
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.project.loop_start_bar)
+                                            .range(1..=64)
+                                            .speed(0.1)
+                                            .prefix("Bar "),
+                                    )
+                                    .on_hover_text("Loop start bar");
+                                    ui.label(
+                                        RichText::new("to")
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(0x04, 0x78, 0x57)),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.project.loop_end_bar)
+                                            .range(2..=65)
+                                            .speed(0.1)
+                                            .prefix("Bar "),
+                                    )
+                                    .on_hover_text("Loop end bar (exclusive)");
+
+                                    if self.project.loop_start_bar >= self.project.loop_end_bar {
+                                        if self.project.loop_start_bar != prev_s {
+                                            self.project.loop_end_bar =
+                                                self.project.loop_start_bar + 1;
+                                        } else {
+                                            self.project.loop_start_bar =
+                                                self.project.loop_end_bar.saturating_sub(1).max(1);
+                                        }
+                                    }
+                                    if self.project.loop_start_bar != prev_s
+                                        || self.project.loop_end_bar != prev_e
+                                    {
+                                        loop_changed = true;
+                                    }
+                                });
+                            });
+                    }
+                    if loop_changed {
+                        self.project.dirty = true;
+                        self.sync_loop_to_audio();
+                    }
+
+                    // Snap-to-Beat Toggle
                     let snap_on = self.project.snap_to_beat;
                     let snap_btn = egui::Button::new(
-                        RichText::new(if snap_on { "Snap: Beat" } else { "Snap: Free" })
+                        RichText::new(if snap_on { "Snap" } else { "Free" })
                             .size(12.0)
                             .strong()
                             .color(if snap_on {
@@ -1511,18 +1749,18 @@ impl StrumBoxApp {
                         },
                     ))
                     .corner_radius(CornerRadius::same(10))
-                    .min_size(egui::vec2(84.0, 34.0));
+                    .min_size(egui::vec2(54.0, 32.0));
                     if ui
                         .add(snap_btn)
                         .on_hover_text(
-                            "Snap clips to beat lines while dragging or cropping (hold Shift to slide freely)",
+                            "Snap clips to beat lines while dragging or cropping (hold Shift for free slide)",
                         )
                         .clicked()
                     {
                         self.project.snap_to_beat = !self.project.snap_to_beat;
                     }
 
-                    // Drum Machine Drawer Toggle Pill (Milestone 6)
+                    // Drum Machine Drawer Toggle Pill
                     let drums_on = self.project.drums.enabled;
                     let drums_label = if drums_on {
                         "● Drums: ON"
@@ -1550,7 +1788,7 @@ impl StrumBoxApp {
                     })
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xA7, 0x8B, 0xFA)))
                     .corner_radius(CornerRadius::same(10))
-                    .min_size(egui::vec2(88.0, 34.0));
+                    .min_size(egui::vec2(84.0, 32.0));
                     if ui
                         .add(drums_btn)
                         .on_hover_text("Open the 6-piece Drum Machine beat maker!")
@@ -1561,8 +1799,8 @@ impl StrumBoxApp {
 
                     // Sync Offset Button
                     let sync_btn = egui::Button::new(
-                        RichText::new(format!("Sync ({}ms)", self.project.sync_offset_ms))
-                            .size(12.0)
+                        RichText::new(format!("Sync {}ms", self.project.sync_offset_ms))
+                            .size(11.5)
                             .strong()
                             .color(if self.show_sync_window {
                                 Color32::WHITE
@@ -1576,7 +1814,7 @@ impl StrumBoxApp {
                         theme::SUBTLE_BG
                     })
                     .corner_radius(CornerRadius::same(10))
-                    .min_size(egui::vec2(82.0, 34.0));
+                    .min_size(egui::vec2(74.0, 32.0));
                     if ui
                         .add(sync_btn)
                         .on_hover_text("Adjust WASAPI overdub timing alignment")
@@ -1844,9 +2082,14 @@ impl StrumBoxApp {
         let busy = is_recording || self.audio.is_counting_in() || self.is_worker_busy();
         let playhead_frames = self.current_playhead();
         let total_frames = self.project.total_frames();
-        let max_content = total_frames.max(playhead_frames);
+        let loop_range = if self.project.loop_enabled {
+            Some(self.project.loop_frame_range())
+        } else {
+            None
+        };
+        let loop_end_frame = loop_range.map(|(_, e)| e).unwrap_or(0);
+        let max_content = total_frames.max(playhead_frames).max(loop_end_frame);
 
-        // Freeze horizontal timeline scale during an active clip drag so clips don't jitter under the cursor!
         let scale = if let Some(drag) = &self.clip_drag {
             TimelineScale::from_frozen(self.project.bpm, drag.frozen_visible_frames)
         } else {
@@ -1857,15 +2100,19 @@ impl StrumBoxApp {
         let mut select_track_idx: Option<usize> = None;
         let mut seek_to_frame: Option<usize> = None;
         let mut delete_track_idx: Option<usize> = None;
+        let mut duplicate_track_idx: Option<usize> = None;
         let mut clear_track_idx: Option<usize> = None;
         let mut reset_trim_idx: Option<usize> = None;
         let mut start_drag: Option<(usize, waveform::ClipDragStart)> = None;
-        let mut mix_updates: Vec<(usize, f32, bool, bool)> = Vec::new();
+        let mut mix_updates: Vec<(usize, f32, f32, bool, bool)> = Vec::new();
         let mut any_edit = false;
 
         let audibilities: Vec<bool> = (0..self.project.tracks.len())
             .map(|i| self.project.is_track_audible(i))
             .collect();
+
+        let available_timeline_viewport = (ui.available_width() - TRACK_HEADER_WIDTH - 4.0).max(320.0);
+        let zoomed_timeline_width = (available_timeline_viewport * self.timeline_zoom).max(320.0);
 
         egui::Frame::new()
             .fill(theme::CARD_BG)
@@ -1873,427 +2120,576 @@ impl StrumBoxApp {
             .corner_radius(CornerRadius::same(16))
             .inner_margin(egui::Margin::same(0))
             .show(ui, |ui| {
-                // 1. Shared Top Bar Ruler Row
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
+                let available_h = (ui.available_height() - 54.0).max(160.0);
 
-                    egui::Frame::new()
-                        .fill(theme::SUBTLE_BG)
-                        .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
-                        .inner_margin(egui::Margin::symmetric(12, 6))
-                        .show(ui, |ui| {
-                            ui.set_width(TRACK_HEADER_WIDTH - 24.0);
-                            ui.set_height(20.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("TRACKS")
-                                        .size(12.0)
-                                        .strong()
-                                        .color(theme::TEXT_SECONDARY),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new("Drag clip to move / crop")
-                                                .size(11.0)
-                                                .color(theme::TEXT_MUTED),
-                                        );
-                                    },
-                                );
-                            });
-                        });
-
-                    if let Some(frame) = waveform::show_timeline_ruler(
-                        ui,
-                        scale,
-                        playhead_frames,
-                        total_frames,
-                        !busy && self.clip_drag.is_none(),
-                        snap_guide,
-                    ) {
-                        seek_to_frame = Some(frame);
-                    }
-                });
-
-                // 2. Scrollable Multi-Track Lanes
-                let available_h = (ui.available_height() - 62.0).max(160.0);
+                // Outer vertical ScrollArea keeps pinned Track Headers (left) and horizontally
+                // scrollable Ruler + Waveforms (right) perfectly aligned row-by-row!
                 egui::ScrollArea::vertical()
                     .max_height(available_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         let active_idx = self.project.active_track;
                         let track_count = self.project.tracks.len();
-                        let active_drag_pair = self
-                            .clip_drag
-                            .as_ref()
-                            .map(|d| (d.track_id, d.kind));
+                        let active_drag_pair =
+                            self.clip_drag.as_ref().map(|d| (d.track_id, d.kind));
 
-                        for idx in 0..track_count {
-                            let is_active = idx == active_idx;
-                            let is_recording_this = is_recording && is_active;
-                            let is_audible = audibilities[idx];
-                            let track = &mut self.project.tracks[idx];
-                            let this_drag_kind = active_drag_pair
-                                .and_then(|(id, k)| if id == track.id { Some(k) } else { None });
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
+                            // ==================================================
+                            // LEFT PINNED COLUMN: TRACKS HEADER + TRACK CARDS
+                            // ==================================================
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                                ui.set_width(TRACK_HEADER_WIDTH);
 
-                                // Left Color Accent Strip (6 px)
-                                let (strip_rect, strip_resp) = ui.allocate_exact_size(
-                                    egui::vec2(6.0, 96.0),
-                                    if track.is_backing {
-                                        egui::Sense::hover()
-                                    } else {
-                                        egui::Sense::click()
-                                    },
-                                );
-                                ui.painter().rect_filled(
-                                    strip_rect,
-                                    CornerRadius::ZERO,
-                                    track.color.accent,
-                                );
-                                if !track.is_backing && strip_resp.clicked() && !busy {
-                                    select_track_idx = Some(idx);
-                                }
-
-                                // Left Track Header Panel
-                                let header_bg = if is_active && !track.is_backing {
-                                    Color32::from_rgba_unmultiplied(
-                                        track.color.soft.r(),
-                                        track.color.soft.g(),
-                                        track.color.soft.b(),
-                                        150,
-                                    )
-                                } else {
-                                    theme::CARD_BG
-                                };
-
-                                let _ = egui::Frame::new()
-                                    .fill(header_bg)
-                                    .stroke(Stroke::new(1.0_f32, theme::LIGHT_BORDER))
-                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                // Top-left TRACKS cell (32 px exact match with ruler)
+                                egui::Frame::new()
+                                    .fill(theme::SUBTLE_BG)
+                                    .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+                                    .inner_margin(egui::Margin::symmetric(10, 6))
                                     .show(ui, |ui| {
-                                        ui.set_width(TRACK_HEADER_WIDTH - 26.0);
-                                        ui.set_height(80.0);
-
-                                        ui.vertical(|ui| {
-                                            // Top row: Track Name + Badge/Select + Delete
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 5.0;
-                                                let name_resp = ui.add(
-                                                    egui::TextEdit::singleline(&mut track.name)
-                                                        .desired_width(114.0)
-                                                        .font(egui::TextStyle::Body),
-                                                );
-                                                if name_resp.changed() {
-                                                    any_edit = true;
-                                                }
-
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        let del_btn = egui::Button::new(
-                                                            RichText::new("x")
-                                                                .size(12.0)
-                                                                .strong()
-                                                                .color(theme::TEXT_MUTED),
-                                                        )
-                                                        .fill(Color32::TRANSPARENT)
-                                                        .corner_radius(CornerRadius::same(6))
-                                                        .min_size(egui::vec2(22.0, 22.0));
-                                                        if ui
-                                                            .add_enabled(!busy, del_btn)
-                                                            .on_hover_text(if track_count > 1 {
-                                                                "Delete track (Undoable)"
-                                                            } else {
-                                                                "Clear track"
-                                                            })
-                                                            .clicked()
-                                                        {
-                                                            delete_track_idx = Some(idx);
-                                                        }
-
-                                                        if track.is_backing {
-                                                            egui::Frame::new()
-                                                                .fill(Color32::from_rgb(
-                                                                    0xD1, 0xFA, 0xE5,
-                                                                ))
-                                                                .stroke(Stroke::new(
-                                                                    1.0_f32,
-                                                                    Color32::from_rgb(
-                                                                        0x6E, 0xE7, 0xB7,
-                                                                    ),
-                                                                ))
-                                                                .corner_radius(CornerRadius::same(
-                                                                    8,
-                                                                ))
-                                                                .inner_margin(
-                                                                    egui::Margin::symmetric(6, 2),
-                                                                )
-                                                                .show(ui, |ui| {
-                                                                    ui.label(
-                                                                        RichText::new("Backing")
-                                                                            .size(11.0)
-                                                                            .strong()
-                                                                            .color(
-                                                                                Color32::from_rgb(
-                                                                                    0x04, 0x78,
-                                                                                    0x57,
-                                                                                ),
-                                                                            ),
-                                                                    );
-                                                                });
-                                                        } else if is_active {
-                                                            let badge_bg = if is_recording_this {
-                                                                theme::RECORD_RED
-                                                            } else {
-                                                                theme::CLIP_BG
-                                                            };
-                                                            let badge_fg = if is_recording_this {
-                                                                Color32::WHITE
-                                                            } else {
-                                                                theme::CLIP_TEXT
-                                                            };
-                                                            egui::Frame::new()
-                                                                .fill(badge_bg)
-                                                                .corner_radius(CornerRadius::same(
-                                                                    8,
-                                                                ))
-                                                                .inner_margin(
-                                                                    egui::Margin::symmetric(6, 2),
-                                                                )
-                                                                .show(ui, |ui| {
-                                                                    ui.label(
-                                                                        RichText::new(
-                                                                            if is_recording_this {
-                                                                                "REC"
-                                                                            } else {
-                                                                                "Rec Here"
-                                                                            },
-                                                                        )
-                                                                        .size(11.0)
-                                                                        .strong()
-                                                                        .color(badge_fg),
-                                                                    );
-                                                                });
-                                                        } else {
-                                                            let pick_btn = egui::Button::new(
-                                                                RichText::new("Select")
-                                                                    .size(11.0)
-                                                                    .strong()
-                                                                    .color(theme::TEXT_SECONDARY),
-                                                            )
-                                                            .fill(theme::SUBTLE_BG)
-                                                            .corner_radius(CornerRadius::same(8))
-                                                            .min_size(egui::vec2(48.0, 22.0));
-                                                            if ui
-                                                                .add_enabled(!busy, pick_btn)
-                                                                .on_hover_text(
-                                                                    "Target this lane for recording",
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                select_track_idx = Some(idx);
-                                                            }
-                                                        }
-                                                    },
-                                                );
-                                            });
-
-                                            ui.add_space(6.0);
-
-                                            // Bottom row: Volume slider + M + S + Uncrop/Clr
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 4.0;
-
-                                                let prev_vol = track.volume;
-                                                ui.spacing_mut().slider_width = 76.0;
-                                                ui.add(
-                                                    egui::Slider::new(&mut track.volume, 0.0..=1.2)
-                                                        .show_value(false),
-                                                )
-                                                .on_hover_text(format!(
-                                                    "Volume: {}%",
-                                                    (track.volume * 100.0).round() as i32
-                                                ));
-                                                if (track.volume - prev_vol).abs() > 1e-4 {
-                                                    any_edit = true;
-                                                    mix_updates.push((
-                                                        track.id,
-                                                        track.volume,
-                                                        track.muted,
-                                                        track.solo,
-                                                    ));
-                                                }
-
-                                                // Mute (M)
-                                                let m_btn = egui::Button::new(
-                                                    RichText::new("M")
-                                                        .size(12.0)
-                                                        .strong()
-                                                        .color(if track.muted {
-                                                            Color32::WHITE
-                                                        } else {
-                                                            theme::TEXT_SECONDARY
-                                                        }),
-                                                )
-                                                .fill(if track.muted {
-                                                    theme::RECORD_RED
-                                                } else {
-                                                    theme::CARD_BG
-                                                })
-                                                .corner_radius(CornerRadius::same(8))
-                                                .min_size(egui::vec2(26.0, 26.0));
-                                                if ui
-                                                    .add(m_btn)
-                                                    .on_hover_text("Mute this track")
-                                                    .clicked()
-                                                {
-                                                    track.muted = !track.muted;
-                                                    any_edit = true;
-                                                    mix_updates.push((
-                                                        track.id,
-                                                        track.volume,
-                                                        track.muted,
-                                                        track.solo,
-                                                    ));
-                                                }
-
-                                                // Solo (S)
-                                                let s_btn = egui::Button::new(
-                                                    RichText::new("S")
-                                                        .size(12.0)
-                                                        .strong()
-                                                        .color(if track.solo {
-                                                            Color32::WHITE
-                                                        } else {
-                                                            theme::TEXT_SECONDARY
-                                                        }),
-                                                )
-                                                .fill(if track.solo {
-                                                    theme::AMBER
-                                                } else {
-                                                    theme::CARD_BG
-                                                })
-                                                .corner_radius(CornerRadius::same(8))
-                                                .min_size(egui::vec2(26.0, 26.0));
-                                                if ui
-                                                    .add(s_btn)
-                                                    .on_hover_text("Solo (hear only this track)")
-                                                    .clicked()
-                                                {
-                                                    track.solo = !track.solo;
-                                                    any_edit = true;
-                                                    mix_updates.push((
-                                                        track.id,
-                                                        track.volume,
-                                                        track.muted,
-                                                        track.solo,
-                                                    ));
-                                                }
-
-                                                // Uncrop ("Full") button if this clip is currently cropped
-                                                if track.is_trimmed() {
-                                                    let full_btn = egui::Button::new(
-                                                        RichText::new("Full")
+                                        ui.set_width(TRACK_HEADER_WIDTH - 22.0);
+                                        ui.set_height(18.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("TRACKS")
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(theme::TEXT_SECONDARY),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new("Vol • Pan • M/S")
                                                             .size(11.0)
-                                                            .strong()
-                                                            .color(Color32::from_rgb(
-                                                                0x03, 0x69, 0xA1,
-                                                            )),
-                                                    )
-                                                    .fill(Color32::from_rgb(0xE0, 0xF2, 0xFE))
-                                                    .corner_radius(CornerRadius::same(7))
-                                                    .min_size(egui::vec2(32.0, 26.0));
-                                                    if ui
-                                                        .add_enabled(!busy, full_btn)
-                                                        .on_hover_text(
-                                                            "Reset crop to show the full clip (Undoable)",
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        reset_trim_idx = Some(idx);
-                                                    }
-                                                }
-
-                                                // Quick Clear button for guitar tracks that have audio
-                                                if !track.is_backing && !track.is_empty() {
-                                                    let clr_btn = egui::Button::new(
-                                                        RichText::new("Clr")
-                                                            .size(11.0)
-                                                            .strong()
                                                             .color(theme::TEXT_MUTED),
-                                                    )
-                                                    .fill(theme::SUBTLE_BG)
-                                                    .corner_radius(CornerRadius::same(7))
-                                                    .min_size(egui::vec2(28.0, 26.0));
-                                                    if ui
-                                                        .add_enabled(!busy, clr_btn)
-                                                        .on_hover_text(format!(
-                                                            "Clear {:.1}s take (Undoable)",
-                                                            track.duration_seconds()
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        clear_track_idx = Some(idx);
-                                                    }
-                                                }
-                                            });
+                                                    );
+                                                },
+                                            );
                                         });
                                     });
 
-                                // Right Waveform Lane (with Move & Crop handles!)
-                                let lane_action = waveform::show_track_lane(
-                                    ui,
-                                    track,
-                                    scale,
-                                    playhead_frames,
-                                    is_recording_this,
-                                    is_active,
-                                    is_audible,
-                                    !busy,
-                                    this_drag_kind,
-                                    snap_guide,
-                                );
-                                if lane_action.select_track && !busy {
-                                    select_track_idx = Some(idx);
-                                }
-                                if let Some(ds) = lane_action.drag_started {
-                                    if !busy {
-                                        start_drag = Some((idx, ds));
-                                    }
+                                // Stacked Track Header Cards (104 px exact match with each lane)
+                                for idx in 0..track_count {
+                                    let is_active = idx == active_idx;
+                                    let is_recording_this = is_recording && is_active;
+                                    let track = &mut self.project.tracks[idx];
+
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+
+                                        // 6 px Color Accent Strip
+                                        let (strip_rect, strip_resp) = ui.allocate_exact_size(
+                                            egui::vec2(6.0, TRACK_ROW_HEIGHT),
+                                            if track.is_backing {
+                                                egui::Sense::hover()
+                                            } else {
+                                                egui::Sense::click()
+                                            },
+                                        );
+                                        ui.painter().rect_filled(
+                                            strip_rect,
+                                            CornerRadius::ZERO,
+                                            track.color.accent,
+                                        );
+                                        if !track.is_backing && strip_resp.clicked() && !busy {
+                                            select_track_idx = Some(idx);
+                                        }
+
+                                        let header_bg = if is_active && !track.is_backing {
+                                            Color32::from_rgba_unmultiplied(
+                                                track.color.soft.r(),
+                                                track.color.soft.g(),
+                                                track.color.soft.b(),
+                                                150,
+                                            )
+                                        } else {
+                                            theme::CARD_BG
+                                        };
+
+                                        egui::Frame::new()
+                                            .fill(header_bg)
+                                            .stroke(Stroke::new(1.0_f32, theme::LIGHT_BORDER))
+                                            .inner_margin(egui::Margin::symmetric(8, 6))
+                                            .show(ui, |ui| {
+                                                ui.set_width(TRACK_HEADER_WIDTH - 24.0);
+                                                ui.set_height(TRACK_ROW_HEIGHT - 14.0);
+
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 4.0;
+
+                                                    // Row 1: Track Name + Rec Here/Select/Backing + Dup + Delete
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        let name_resp = ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut track.name,
+                                                            )
+                                                            .desired_width(114.0)
+                                                            .font(egui::TextStyle::Body),
+                                                        );
+                                                        if name_resp.changed() {
+                                                            any_edit = true;
+                                                        }
+
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                let del_btn = egui::Button::new(
+                                                                    RichText::new("x")
+                                                                        .size(11.5)
+                                                                        .strong()
+                                                                        .color(theme::TEXT_MUTED),
+                                                                )
+                                                                .fill(Color32::TRANSPARENT)
+                                                                .corner_radius(CornerRadius::same(6))
+                                                                .min_size(egui::vec2(20.0, 22.0));
+                                                                if ui
+                                                                    .add_enabled(!busy, del_btn)
+                                                                    .on_hover_text(
+                                                                        if track_count > 1 {
+                                                                            "Delete track (Undoable)"
+                                                                        } else {
+                                                                            "Clear track"
+                                                                        },
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    delete_track_idx = Some(idx);
+                                                                }
+
+                                                                // Duplicate track button (1 click copies clip right after it!)
+                                                                if !track.is_empty() {
+                                                                    let dup_btn = egui::Button::new(
+                                                                        RichText::new("Dup")
+                                                                            .size(10.5)
+                                                                            .strong()
+                                                                            .color(Color32::from_rgb(
+                                                                                0x03, 0x69, 0xA1,
+                                                                            )),
+                                                                    )
+                                                                    .fill(Color32::from_rgb(
+                                                                        0xE0, 0xF2, 0xFE,
+                                                                    ))
+                                                                    .corner_radius(
+                                                                        CornerRadius::same(7),
+                                                                    )
+                                                                    .min_size(egui::vec2(32.0, 22.0));
+                                                                    if ui
+                                                                        .add_enabled(!busy, dup_btn)
+                                                                        .on_hover_text(
+                                                                            "Duplicate this track right after it (Undoable)",
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        duplicate_track_idx =
+                                                                            Some(idx);
+                                                                    }
+                                                                }
+
+                                                                if track.is_backing {
+                                                                    egui::Frame::new()
+                                                                        .fill(Color32::from_rgb(
+                                                                            0xD1, 0xFA, 0xE5,
+                                                                        ))
+                                                                        .stroke(Stroke::new(
+                                                                            1.0_f32,
+                                                                            Color32::from_rgb(
+                                                                                0x6E, 0xE7, 0xB7,
+                                                                            ),
+                                                                        ))
+                                                                        .corner_radius(
+                                                                            CornerRadius::same(7),
+                                                                        )
+                                                                        .inner_margin(
+                                                                            egui::Margin::symmetric(
+                                                                                5, 2,
+                                                                            ),
+                                                                        )
+                                                                        .show(ui, |ui| {
+                                                                            ui.label(
+                                                                                RichText::new("Back")
+                                                                                    .size(10.5)
+                                                                                    .strong()
+                                                                                    .color(
+                                                                                        Color32::from_rgb(
+                                                                                            0x04,
+                                                                                            0x78,
+                                                                                            0x57,
+                                                                                        ),
+                                                                                    ),
+                                                                            );
+                                                                        });
+                                                                } else if is_active {
+                                                                    let badge_bg =
+                                                                        if is_recording_this {
+                                                                            theme::RECORD_RED
+                                                                        } else {
+                                                                            theme::CLIP_BG
+                                                                        };
+                                                                    let badge_fg =
+                                                                        if is_recording_this {
+                                                                            Color32::WHITE
+                                                                        } else {
+                                                                            theme::CLIP_TEXT
+                                                                        };
+                                                                    egui::Frame::new()
+                                                                        .fill(badge_bg)
+                                                                        .corner_radius(
+                                                                            CornerRadius::same(7),
+                                                                        )
+                                                                        .inner_margin(
+                                                                            egui::Margin::symmetric(
+                                                                                5, 2,
+                                                                            ),
+                                                                        )
+                                                                        .show(ui, |ui| {
+                                                                            ui.label(
+                                                                                RichText::new(
+                                                                                    if is_recording_this {
+                                                                                        "REC"
+                                                                                    } else {
+                                                                                        "Rec"
+                                                                                    },
+                                                                                )
+                                                                                .size(10.5)
+                                                                                .strong()
+                                                                                .color(badge_fg),
+                                                                            );
+                                                                        });
+                                                                } else {
+                                                                    let pick_btn =
+                                                                        egui::Button::new(
+                                                                            RichText::new("Pick")
+                                                                                .size(10.5)
+                                                                                .strong()
+                                                                                .color(
+                                                                                    theme::TEXT_SECONDARY,
+                                                                                ),
+                                                                        )
+                                                                        .fill(theme::SUBTLE_BG)
+                                                                        .corner_radius(
+                                                                            CornerRadius::same(7),
+                                                                        )
+                                                                        .min_size(egui::vec2(
+                                                                            36.0, 22.0,
+                                                                        ));
+                                                                    if ui
+                                                                        .add_enabled(
+                                                                            !busy,
+                                                                            pick_btn,
+                                                                        )
+                                                                        .on_hover_text(
+                                                                            "Target this lane for recording",
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        select_track_idx =
+                                                                            Some(idx);
+                                                                    }
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+
+                                                    // Row 2: Volume slider + M + S + Full + Clr
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        ui.label(
+                                                            RichText::new("Vol")
+                                                                .size(11.0)
+                                                                .strong()
+                                                                .color(theme::TEXT_MUTED),
+                                                        );
+
+                                                        let prev_vol = track.volume;
+                                                        ui.spacing_mut().slider_width = 76.0;
+                                                        ui.add(
+                                                            egui::Slider::new(
+                                                                &mut track.volume,
+                                                                0.0..=1.2,
+                                                            )
+                                                            .show_value(false),
+                                                        )
+                                                        .on_hover_text(format!(
+                                                            "Volume: {}%",
+                                                            (track.volume * 100.0).round() as i32
+                                                        ));
+                                                        if (track.volume - prev_vol).abs() > 1e-4 {
+                                                            any_edit = true;
+                                                            mix_updates.push((
+                                                                track.id,
+                                                                track.volume,
+                                                                track.pan,
+                                                                track.muted,
+                                                                track.solo,
+                                                            ));
+                                                        }
+
+                                                        // Mute (M)
+                                                        let m_btn = egui::Button::new(
+                                                            RichText::new("M")
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(if track.muted {
+                                                                    Color32::WHITE
+                                                                } else {
+                                                                    theme::TEXT_SECONDARY
+                                                                }),
+                                                        )
+                                                        .fill(if track.muted {
+                                                            theme::RECORD_RED
+                                                        } else {
+                                                            theme::CARD_BG
+                                                        })
+                                                        .corner_radius(CornerRadius::same(7))
+                                                        .min_size(egui::vec2(25.0, 24.0));
+                                                        if ui
+                                                            .add(m_btn)
+                                                            .on_hover_text("Mute this track")
+                                                            .clicked()
+                                                        {
+                                                            track.muted = !track.muted;
+                                                            any_edit = true;
+                                                            mix_updates.push((
+                                                                track.id,
+                                                                track.volume,
+                                                                track.pan,
+                                                                track.muted,
+                                                                track.solo,
+                                                            ));
+                                                        }
+
+                                                        // Solo (S)
+                                                        let s_btn = egui::Button::new(
+                                                            RichText::new("S")
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(if track.solo {
+                                                                    Color32::WHITE
+                                                                } else {
+                                                                    theme::TEXT_SECONDARY
+                                                                }),
+                                                        )
+                                                        .fill(if track.solo {
+                                                            theme::AMBER
+                                                        } else {
+                                                            theme::CARD_BG
+                                                        })
+                                                        .corner_radius(CornerRadius::same(7))
+                                                        .min_size(egui::vec2(25.0, 24.0));
+                                                        if ui
+                                                            .add(s_btn)
+                                                            .on_hover_text(
+                                                                "Solo (hear only this track)",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            track.solo = !track.solo;
+                                                            any_edit = true;
+                                                            mix_updates.push((
+                                                                track.id,
+                                                                track.volume,
+                                                                track.pan,
+                                                                track.muted,
+                                                                track.solo,
+                                                            ));
+                                                        }
+
+                                                        if track.is_trimmed() {
+                                                            let full_btn = egui::Button::new(
+                                                                RichText::new("Full")
+                                                                    .size(10.5)
+                                                                    .strong()
+                                                                    .color(Color32::from_rgb(
+                                                                        0x03, 0x69, 0xA1,
+                                                                    )),
+                                                            )
+                                                            .fill(Color32::from_rgb(
+                                                                0xE0, 0xF2, 0xFE,
+                                                            ))
+                                                            .corner_radius(CornerRadius::same(7))
+                                                            .min_size(egui::vec2(30.0, 24.0));
+                                                            if ui
+                                                                .add_enabled(!busy, full_btn)
+                                                                .on_hover_text(
+                                                                    "Reset crop to full clip",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                reset_trim_idx = Some(idx);
+                                                            }
+                                                        }
+
+                                                        if !track.is_backing && !track.is_empty() {
+                                                            let clr_btn = egui::Button::new(
+                                                                RichText::new("Clr")
+                                                                    .size(10.5)
+                                                                    .strong()
+                                                                    .color(theme::TEXT_MUTED),
+                                                            )
+                                                            .fill(theme::SUBTLE_BG)
+                                                            .corner_radius(CornerRadius::same(7))
+                                                            .min_size(egui::vec2(26.0, 24.0));
+                                                            if ui
+                                                                .add_enabled(!busy, clr_btn)
+                                                                .on_hover_text(format!(
+                                                                    "Clear {:.1}s take (Undoable)",
+                                                                    track.duration_seconds()
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                clear_track_idx = Some(idx);
+                                                            }
+                                                        }
+                                                    });
+
+                                                    // Row 3: Stereo Pan (L — C — R, double-click to center!)
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                                        ui.label(
+                                                            RichText::new("Pan")
+                                                                .size(11.0)
+                                                                .strong()
+                                                                .color(theme::TEXT_MUTED),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new("L")
+                                                                .size(10.5)
+                                                                .color(theme::TEXT_MUTED),
+                                                        );
+
+                                                        let prev_pan = track.pan;
+                                                        ui.spacing_mut().slider_width = 112.0;
+                                                        let pan_resp = ui
+                                                            .add(
+                                                                egui::Slider::new(
+                                                                    &mut track.pan,
+                                                                    -1.0..=1.0,
+                                                                )
+                                                                .show_value(false),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Pan Left / Right (double-click to center)",
+                                                            );
+                                                        if pan_resp.double_clicked() {
+                                                            track.pan = 0.0;
+                                                        }
+                                                        if (track.pan - prev_pan).abs() > 1e-4 {
+                                                            any_edit = true;
+                                                            mix_updates.push((
+                                                                track.id,
+                                                                track.volume,
+                                                                track.pan,
+                                                                track.muted,
+                                                                track.solo,
+                                                            ));
+                                                        }
+
+                                                        ui.label(
+                                                            RichText::new("R")
+                                                                .size(10.5)
+                                                                .color(theme::TEXT_MUTED),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(Self::format_pan(
+                                                                track.pan,
+                                                            ))
+                                                            .size(11.0)
+                                                            .monospace()
+                                                            .strong()
+                                                            .color(if track.pan.abs() < 0.03 {
+                                                                theme::TEXT_MUTED
+                                                            } else {
+                                                                Color32::from_rgb(0x03, 0x69, 0xA1)
+                                                            }),
+                                                        );
+                                                    });
+                                                });
+                                            });
+                                    });
                                 }
                             });
 
-                            if idx + 1 < track_count {
-                                ui.painter().line_segment(
-                                    [
-                                        egui::pos2(ui.min_rect().left(), ui.cursor().top()),
-                                        egui::pos2(ui.max_rect().right(), ui.cursor().top()),
-                                    ],
-                                    Stroke::new(1.0_f32, theme::LIGHT_BORDER),
-                                );
-                            }
-                        }
+                            // ==================================================
+                            // RIGHT SCROLLABLE COLUMN: RULER + ZOOMED WAVEFORMS
+                            // ==================================================
+                            egui::ScrollArea::horizontal()
+                                .id_salt("timeline_h_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+
+                                        // Shared Top Bar Ruler (32 px)
+                                        if let Some(frame) = waveform::show_timeline_ruler(
+                                            ui,
+                                            zoomed_timeline_width,
+                                            scale,
+                                            playhead_frames,
+                                            total_frames.max(loop_end_frame),
+                                            !busy && self.clip_drag.is_none(),
+                                            snap_guide,
+                                            loop_range,
+                                        ) {
+                                            seek_to_frame = Some(frame);
+                                        }
+
+                                        // Stacked Waveform Lanes (104 px each)
+                                        for idx in 0..track_count {
+                                            let is_active = idx == active_idx;
+                                            let is_recording_this = is_recording && is_active;
+                                            let is_audible = audibilities[idx];
+                                            let track = &self.project.tracks[idx];
+                                            let this_drag_kind = active_drag_pair.and_then(
+                                                |(id, k)| if id == track.id { Some(k) } else { None },
+                                            );
+
+                                            let lane_action = waveform::show_track_lane(
+                                                ui,
+                                                zoomed_timeline_width,
+                                                track,
+                                                scale,
+                                                playhead_frames,
+                                                is_recording_this,
+                                                is_active,
+                                                is_audible,
+                                                !busy,
+                                                this_drag_kind,
+                                                snap_guide,
+                                                loop_range,
+                                            );
+                                            if lane_action.select_track && !busy {
+                                                select_track_idx = Some(idx);
+                                            }
+                                            if let Some(ds) = lane_action.drag_started {
+                                                if !busy {
+                                                    start_drag = Some((idx, ds));
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+                        });
                     });
             });
 
-        // Bottom Action Row: + Add Guitar Track + Status Pill / Legend
-        ui.add_space(10.0);
+        // Bottom Action Row: + Add Guitar Track + Timeline Zoom + Status Pill
+        ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             let add_btn = egui::Button::new(
                 RichText::new("+ Add Guitar Track")
-                    .size(13.5)
+                    .size(13.0)
                     .strong()
                     .color(Color32::WHITE),
             )
             .fill(theme::SKY_BLUE)
             .corner_radius(CornerRadius::same(12))
-            .min_size(egui::vec2(168.0, 36.0));
+            .min_size(egui::vec2(160.0, 34.0));
 
             if ui.add_enabled(!busy, add_btn).clicked() {
                 let new_idx = self.project.add_guitar_track();
@@ -2302,6 +2698,75 @@ impl StrumBoxApp {
                 self.status_notice =
                     Some(format!("Added \"{new_name}\" — press Record to overdub!"));
             }
+
+            // Timeline Zoom control (- | 100% | +)
+            egui::Frame::new()
+                .fill(theme::CARD_BG)
+                .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(5, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.label(
+                            RichText::new("Zoom")
+                                .size(11.5)
+                                .strong()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        if ui
+                            .add_enabled(
+                                self.timeline_zoom > 1.01,
+                                egui::Button::new(RichText::new("-").size(13.0).strong())
+                                    .fill(theme::SUBTLE_BG)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(egui::vec2(24.0, 24.0)),
+                            )
+                            .on_hover_text("Zoom out timeline (Ctrl + Mouse Wheel)")
+                            .clicked()
+                        {
+                            self.timeline_zoom = (self.timeline_zoom / 1.5).max(1.0);
+                            if self.timeline_zoom < 1.15 {
+                                self.timeline_zoom = 1.0;
+                            }
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "{}%",
+                                        (self.timeline_zoom * 100.0).round() as i32
+                                    ))
+                                    .size(11.5)
+                                    .monospace()
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .min_size(egui::vec2(44.0, 24.0)),
+                            )
+                            .on_hover_text("Click to reset zoom to 100%")
+                            .clicked()
+                        {
+                            self.timeline_zoom = 1.0;
+                        }
+
+                        if ui
+                            .add_enabled(
+                                self.timeline_zoom < 7.99,
+                                egui::Button::new(RichText::new("+").size(13.0).strong())
+                                    .fill(theme::SUBTLE_BG)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(egui::vec2(24.0, 24.0)),
+                            )
+                            .on_hover_text("Zoom in timeline for easy cropping (Ctrl + Mouse Wheel)")
+                            .clicked()
+                        {
+                            self.timeline_zoom = (self.timeline_zoom * 1.5).min(8.0);
+                        }
+                    });
+                });
 
             let (pill_bg, pill_text_color, msg) = if let Some(err) = &self.audio.last_error {
                 (theme::CLIP_BG, theme::CLIP_TEXT, err.as_str())
@@ -2317,20 +2782,24 @@ impl StrumBoxApp {
                 (
                     Color32::from_rgb(0xD1, 0xFA, 0xE5),
                     Color32::from_rgb(0x04, 0x78, 0x57),
-                    "Playing mix through speakers",
+                    if self.project.loop_enabled {
+                        "Looping section..."
+                    } else {
+                        "Playing mix through speakers"
+                    },
                 )
             } else {
                 (
                     theme::SUBTLE_BG,
                     theme::TEXT_SECONDARY,
-                    "Drag clips to slide • Drag edges to crop",
+                    "Drag clips to slide • Edges to crop",
                 )
             };
 
             egui::Frame::new()
                 .fill(pill_bg)
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(10, 7))
+                .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(msg)
@@ -2343,7 +2812,7 @@ impl StrumBoxApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new("←/→ = Skip Bar  •  ↑ = Start  •  Ctrl+S = Save  •  Ctrl+Z = Undo")
-                        .size(12.0)
+                        .size(11.5)
                         .color(theme::TEXT_MUTED),
                 );
             });
@@ -2353,8 +2822,8 @@ impl StrumBoxApp {
         if any_edit {
             self.project.dirty = true;
         }
-        for (id, vol, muted, solo) in mix_updates {
-            self.audio.update_track_mix(id, vol, muted, solo);
+        for (id, vol, pan, muted, solo) in mix_updates {
+            self.audio.update_track_mix(id, vol, pan, muted, solo);
         }
         if let Some((idx, ds)) = start_drag {
             if let Some(t) = self.project.tracks.get(idx) {
@@ -2382,6 +2851,14 @@ impl StrumBoxApp {
         }
         if let Some(frame) = seek_to_frame {
             self.audio.seek_playback(frame);
+        }
+        if let Some(idx) = duplicate_track_idx {
+            self.stop_all();
+            if let Some(msg) = self.project.duplicate_track(idx) {
+                self.mix_dirty = true;
+                self.sync_mix_to_audio();
+                self.status_notice = Some(msg);
+            }
         }
         if let Some(idx) = reset_trim_idx {
             if let Some(t) = self.project.tracks.get(idx) {
@@ -2437,9 +2914,18 @@ impl eframe::App for StrumBoxApp {
         self.update_clip_drag(ctx);
         self.update_window_title(ctx);
 
-        // 2. Poll live guitar meter & drain any newly recorded audio samples
+        // 2. Poll live guitar meter, tuner pitch stream, & recorded audio samples
         let (peak, clipped) = self.audio.poll_input_meter();
         self.meter.update(peak, clipped);
+
+        self.audio.set_tuner_enabled(self.tuner.open);
+        if self.tuner.open {
+            self.tuner_scratch.clear();
+            self.audio.drain_tuner_samples(&mut self.tuner_scratch);
+            if !self.tuner_scratch.is_empty() {
+                self.tuner.push_samples(&self.tuner_scratch);
+            }
+        }
 
         if self.audio.is_recording() {
             if !self.recording_in_progress {
@@ -2459,12 +2945,27 @@ impl eframe::App for StrumBoxApp {
             }
         }
 
-        // 3. Keyboard shortcuts (ignored while typing inside a track name box)
+        // 3. Ctrl + Mouse Wheel smooth timeline zoom
+        let zoom_delta = ctx.input(|i| {
+            if i.modifiers.ctrl {
+                i.raw_scroll_delta.y
+            } else {
+                0.0
+            }
+        });
+        if zoom_delta.abs() > 0.5 && self.clip_drag.is_none() {
+            let factor = if zoom_delta > 0.0 { 1.18 } else { 1.0 / 1.18 };
+            self.timeline_zoom = (self.timeline_zoom * factor).clamp(1.0, 8.0);
+            if self.timeline_zoom < 1.04 {
+                self.timeline_zoom = 1.0;
+            }
+        }
+
+        // 4. Keyboard shortcuts (ignored while typing inside a track name box)
         if !ctx.wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.audio.is_counting_in() {
                 self.stop_all();
             }
-            // Live drum tap pads on keys 1..=6 when the Drum Machine drawer is open!
             if self.show_drums_drawer && self.pending_confirm.is_none() {
                 let pad_keys = [
                     (egui::Key::Num1, DrumVoice::Crash),
@@ -2477,7 +2978,8 @@ impl eframe::App for StrumBoxApp {
                 for (key, voice) in pad_keys {
                     if ctx.input(|i| i.key_pressed(key)) {
                         self.drum_drawer.flash_pad(voice);
-                        self.audio.trigger_drum_pad(voice, self.project.drums.volume.max(0.55));
+                        self.audio
+                            .trigger_drum_pad(voice, self.project.drums.volume.max(0.55));
                     }
                 }
             }
@@ -2490,7 +2992,6 @@ impl eframe::App for StrumBoxApp {
             }
             let busy_rec = self.audio.is_recording() || self.audio.is_counting_in();
             if !busy_rec && !self.is_worker_busy() && self.pending_confirm.is_none() {
-                // Timeline jump shortcuts (works both during playback and while stopped!)
                 let frames_per_bar =
                     (Metronome::frames_per_beat(self.project.bpm) * 4.0).round() as usize;
                 let total_frames = self.project.total_frames();
@@ -2526,7 +3027,7 @@ impl eframe::App for StrumBoxApp {
             }
         }
 
-        // 4. Top Gear Bar + Transport & Metronome Bar
+        // 5. Top Gear Bar + Transport & Metronome Bar
         egui::TopBottomPanel::top("gear_and_transport")
             .frame(egui::Frame::new().fill(theme::CANVAS_BG))
             .show(ctx, |ui| {
@@ -2534,7 +3035,7 @@ impl eframe::App for StrumBoxApp {
                 self.show_transport_bar(ui);
             });
 
-        // 5. Collapsible Bottom Drum Machine Drawer (Milestone 6)
+        // 6. Collapsible Bottom Drum Machine Drawer
         if self.show_drums_drawer {
             let active_step = self.audio.active_drum_step();
             let is_playing = self.audio.is_playing();
@@ -2589,23 +3090,30 @@ impl eframe::App for StrumBoxApp {
             }
         }
 
-        // 6. Multi-Track Timeline Workspace
+        // 7. Multi-Track Timeline Workspace
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(theme::CANVAS_BG)
-                    .inner_margin(egui::Margin::symmetric(18, 14)),
+                    .inner_margin(egui::Margin::symmetric(18, 12)),
             )
             .show(ctx, |ui| {
                 self.show_multitrack_workspace(ui);
             });
 
-        // 6. Floating Sync Offset Popover, Unsaved Confirm Modal, & 4-Beat Count-In Overlay
+        // 8. Floating Popups: Guitar Tuner, Sync Offset, Unsaved Confirm, & Count-In Overlay
+        if let Some(ref_hz) = self.tuner.show(
+            ctx,
+            self.audio.input_rate.is_some(),
+            self.audio.is_input_muted(),
+        ) {
+            self.audio.play_reference_tone(ref_hz);
+        }
         self.show_sync_offset_window(ctx);
         self.show_unsaved_confirm_modal(ctx);
         self.show_countin_overlay(ctx);
 
-        // Keep UI smooth at ~60fps for live meter, beat pulse, count-in, and waveforms.
+        // Keep UI smooth at ~60fps for live meter, tuner needle, beat pulse, count-in, and waveforms.
         ctx.request_repaint_after(Duration::from_millis(16));
     }
 }

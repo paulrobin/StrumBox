@@ -1,3 +1,4 @@
+use std::f32::consts::TAU;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
     Arc,
@@ -52,12 +53,18 @@ pub enum OutputCommand {
     UpdateTrack {
         id: usize,
         volume: f32,
+        pan: f32,
         muted: bool,
         solo: bool,
     },
     SetMetronome {
         enabled: bool,
         bpm: u16,
+    },
+    SetLoop {
+        enabled: bool,
+        start_frame: usize,
+        end_frame: usize,
     },
     SetDrums {
         pattern: Box<DrumPattern>,
@@ -67,6 +74,7 @@ pub enum OutputCommand {
         voice: DrumVoice,
         gain: f32,
     },
+    PlayRefTone(f32),
     Seek(usize),
     Play,
     StartOverdub {
@@ -81,6 +89,8 @@ pub enum OutputCommand {
 pub struct InputShared {
     pub channel_mode: AtomicU8,
     pub is_recording: AtomicBool,
+    pub tuner_enabled: AtomicBool,
+    pub input_muted: AtomicBool,
     pub peak_bits: AtomicU32,
     pub clipped: AtomicBool,
 }
@@ -90,6 +100,8 @@ impl InputShared {
         Self {
             channel_mode: AtomicU8::new(mode.to_u8()),
             is_recording: AtomicBool::new(false),
+            tuner_enabled: AtomicBool::new(false),
+            input_muted: AtomicBool::new(false),
             peak_bits: AtomicU32::new(0.0f32.to_bits()),
             clipped: AtomicBool::new(false),
         }
@@ -135,6 +147,8 @@ pub struct OutputShared {
     pub countin_beat: AtomicU8,
     /// Active drum sequencer step (`0..32`), or `DRUM_STEP_NONE` (255) when idle.
     pub drum_step: AtomicU8,
+    /// Master speaker playback mute toggle.
+    pub output_muted: AtomicBool,
 }
 
 impl OutputShared {
@@ -144,6 +158,7 @@ impl OutputShared {
             playhead_frames: AtomicU64::new(0),
             countin_beat: AtomicU8::new(0),
             drum_step: AtomicU8::new(DRUM_STEP_NONE),
+            output_muted: AtomicBool::new(false),
         }
     }
 
@@ -235,11 +250,13 @@ pub fn list_output_devices() -> Vec<(AudioDeviceInfo, cpal::Device)> {
     .collect()
 }
 
-/// Build and start a WASAPI input stream that feeds the live meter and recording ring buffer.
+/// Build and start a WASAPI input stream that feeds the live meter, recording ring buffer,
+/// and (when open) the guitar pitch tuner ring buffer.
 pub fn start_input_stream(
     device: &cpal::Device,
     shared: Arc<InputShared>,
     mut sample_tx: Producer<f32>,
+    mut tuner_tx: Producer<f32>,
 ) -> Result<(cpal::Stream, u32, u16), String> {
     let supported = device
         .default_input_config()
@@ -261,15 +278,24 @@ pub fn start_input_stream(
     let process_frame = |frame: &[f32],
                          shared: &InputShared,
                          resampler: &mut LinearResampler,
-                         sample_tx: &mut Producer<f32>| {
+                         sample_tx: &mut Producer<f32>,
+                         tuner_tx: &mut Producer<f32>| {
         let mode = InputChannelMode::from_u8(shared.channel_mode.load(Ordering::Relaxed));
-        let mono = extract_input_sample(frame, mode);
+        let mono = if shared.input_muted.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            extract_input_sample(frame, mode)
+        };
         shared.update_peak(mono.abs());
 
         let recording = shared.is_recording.load(Ordering::Acquire);
+        let tuning = shared.tuner_enabled.load(Ordering::Relaxed);
         resampler.push_sample(mono, |s| {
             if recording {
                 let _ = sample_tx.push(s);
+            }
+            if tuning {
+                let _ = tuner_tx.push(s);
             }
         });
     };
@@ -279,7 +305,13 @@ pub fn start_input_stream(
             &config,
             move |data: &[f32], _| {
                 for frame in data.chunks_exact(ch_usize) {
-                    process_frame(frame, &shared, &mut resampler, &mut sample_tx);
+                    process_frame(
+                        frame,
+                        &shared,
+                        &mut resampler,
+                        &mut sample_tx,
+                        &mut tuner_tx,
+                    );
                 }
             },
             err_fn,
@@ -298,6 +330,7 @@ pub fn start_input_stream(
                         &shared,
                         &mut resampler,
                         &mut sample_tx,
+                        &mut tuner_tx,
                     );
                 }
             },
@@ -317,6 +350,7 @@ pub fn start_input_stream(
                         &shared,
                         &mut resampler,
                         &mut sample_tx,
+                        &mut tuner_tx,
                     );
                 }
             },
@@ -336,6 +370,7 @@ pub fn start_input_stream(
                         &shared,
                         &mut resampler,
                         &mut sample_tx,
+                        &mut tuner_tx,
                     );
                 }
             },
@@ -355,17 +390,66 @@ pub fn start_input_stream(
     Ok((stream, sample_rate, channels))
 }
 
+/// Short plucked reference tone synthesizer for clicking strings in the Guitar Tuner.
+struct RefToneState {
+    active: bool,
+    freq_hz: f32,
+    t_secs: f32,
+    dt: f32,
+}
+
+impl RefToneState {
+    fn new(output_rate: u32) -> Self {
+        Self {
+            active: false,
+            freq_hz: 110.0,
+            t_secs: 0.0,
+            dt: 1.0 / output_rate.max(1) as f32,
+        }
+    }
+
+    fn trigger(&mut self, freq_hz: f32) {
+        self.active = true;
+        self.freq_hz = freq_hz.clamp(50.0, 2000.0);
+        self.t_secs = 0.0;
+    }
+
+    #[inline]
+    fn next_sample(&mut self) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        let t = self.t_secs;
+        if t >= 1.4 {
+            self.active = false;
+            return 0.0;
+        }
+        let attack = (t / 0.008).min(1.0);
+        let env = (-t * 2.6).exp() * attack * 0.28;
+        let f = self.freq_hz;
+        let wave = (TAU * f * t).sin()
+            + 0.32 * (TAU * f * 2.0 * t).sin() * (-t * 1.5).exp()
+            + 0.12 * (TAU * f * 3.0 * t).sin() * (-t * 3.0).exp();
+        self.t_secs += self.dt;
+        wave * env
+    }
+}
+
 /// Real-time multi-track + metronome + count-in + 6-piece drum machine state on the output thread.
 struct OutputPlaybackState {
     mixer: MultiTrackMixer,
     metronome: Metronome,
     drums: DrumSynthEngine,
+    ref_tone: RefToneState,
     input_shared: Arc<InputShared>,
     pos: f64,
     step: f64,
     mode: TransportMode,
     /// When no audio tracks exist yet and live Drums are ON, loop drums freely until Stop.
     loop_drums_only: bool,
+    loop_enabled: bool,
+    loop_start: usize,
+    loop_end: usize,
     click_enabled: bool,
     bpm: u16,
     countin_pos: f64,
@@ -385,11 +469,15 @@ impl OutputPlaybackState {
             mixer: MultiTrackMixer::new(),
             metronome: Metronome::new(),
             drums: DrumSynthEngine::new(output_rate, drum_pattern, drum_kit_samples),
+            ref_tone: RefToneState::new(output_rate),
             input_shared,
             pos: 0.0,
             step: INTERNAL_SAMPLE_RATE as f64 / output_rate.max(1) as f64,
             mode: TransportMode::Stopped,
             loop_drums_only: false,
+            loop_enabled: false,
+            loop_start: 0,
+            loop_end: 0,
             click_enabled,
             bpm: bpm.clamp(40, 240),
             countin_pos: 0.0,
@@ -407,14 +495,24 @@ impl OutputPlaybackState {
                 OutputCommand::UpdateTrack {
                     id,
                     volume,
+                    pan,
                     muted,
                     solo,
                 } => {
-                    self.mixer.update_track_params(id, volume, muted, solo);
+                    self.mixer.update_track_params(id, volume, pan, muted, solo);
                 }
                 OutputCommand::SetMetronome { enabled, bpm } => {
                     self.click_enabled = enabled;
                     self.bpm = bpm.clamp(40, 240);
+                }
+                OutputCommand::SetLoop {
+                    enabled,
+                    start_frame,
+                    end_frame,
+                } => {
+                    self.loop_enabled = enabled;
+                    self.loop_start = start_frame;
+                    self.loop_end = end_frame;
                 }
                 OutputCommand::SetDrums {
                     pattern,
@@ -433,6 +531,9 @@ impl OutputPlaybackState {
                 OutputCommand::TriggerDrumPad { voice, gain } => {
                     self.drums.trigger_voice(voice, gain);
                 }
+                OutputCommand::PlayRefTone(freq_hz) => {
+                    self.ref_tone.trigger(freq_hz);
+                }
                 OutputCommand::Seek(frame) => {
                     self.pos = frame as f64;
                     self.drums.reset_step_tracker();
@@ -443,7 +544,18 @@ impl OutputPlaybackState {
                     self.drums.reset_step_tracker();
                     shared.countin_beat.store(0, Ordering::Relaxed);
                     let end = self.mixer.song_end_frames();
-                    if end > 0 {
+                    let has_loop = self.loop_enabled && self.loop_end > self.loop_start;
+
+                    if has_loop && (end > 0 || self.drums.is_enabled() || self.click_enabled) {
+                        if self.pos < self.loop_start as f64 || self.pos >= self.loop_end as f64 {
+                            self.pos = self.loop_start as f64;
+                        }
+                        self.loop_drums_only = end == 0;
+                        self.mode = TransportMode::Playing;
+                        shared
+                            .mode
+                            .store(TransportMode::Playing as u8, Ordering::Relaxed);
+                    } else if end > 0 {
                         if self.pos >= end as f64 {
                             self.pos = 0.0;
                         }
@@ -453,7 +565,6 @@ impl OutputPlaybackState {
                             .mode
                             .store(TransportMode::Playing as u8, Ordering::Relaxed);
                     } else if self.drums.is_enabled() {
-                        // Allow jamming over the drum beat immediately even before recording tracks!
                         self.pos = 0.0;
                         self.loop_drums_only = true;
                         self.mode = TransportMode::Playing;
@@ -519,16 +630,16 @@ impl OutputPlaybackState {
 
     #[inline]
     fn next_stereo_sample(&mut self, shared: &OutputShared) -> (f32, f32) {
+        let ref_s = self.ref_tone.next_sample();
         match self.mode {
             TransportMode::Stopped => {
-                // Keep rendering sounding tap-pad drum hits even while transport is stopped!
+                // Keep rendering sounding tap-pad drum hits and tuner reference tones when stopped!
                 let (dl, dr) = self.drums.next_stereo_sample();
-                (soft_clip(dl), soft_clip(dr))
+                (soft_clip(dl + ref_s), soft_clip(dr + ref_s))
             }
             TransportMode::CountIn => {
                 let countin_total = Metronome::frames_per_beat(self.bpm) * 4.0;
                 if self.countin_pos >= countin_total {
-                    // Sample-accurate transition directly into recording on Beat 1!
                     self.mode = TransportMode::Overdubbing;
                     self.pos = self.pending_record_start as f64;
                     self.drums.reset_step_tracker();
@@ -555,7 +666,10 @@ impl OutputPlaybackState {
                         0.0
                     };
                     self.pos += self.step;
-                    return (soft_clip(l + dl + click), soft_clip(r + dr + click));
+                    return (
+                        soft_clip(l + dl + click + ref_s),
+                        soft_clip(r + dr + click + ref_s),
+                    );
                 }
 
                 let beat = Metronome::beat_in_bar(self.countin_pos, self.bpm);
@@ -563,19 +677,30 @@ impl OutputPlaybackState {
                 let click = self.metronome.sample_at_frame(self.countin_pos, self.bpm);
                 let (dl, dr) = self.drums.next_stereo_sample();
                 self.countin_pos += self.step;
-                (soft_clip(click + dl), soft_clip(click + dr))
+                (
+                    soft_clip(click + dl + ref_s),
+                    soft_clip(click + dr + ref_s),
+                )
             }
             TransportMode::Playing => {
-                let end = self.mixer.song_end_frames();
-                if !self.loop_drums_only && (end == 0 || self.pos >= end as f64) {
-                    self.mode = TransportMode::Stopped;
-                    self.drums.silence_all();
-                    shared.drum_step.store(DRUM_STEP_NONE, Ordering::Relaxed);
-                    shared
-                        .mode
-                        .store(TransportMode::Stopped as u8, Ordering::Relaxed);
-                    shared.playhead_frames.store(end as u64, Ordering::Relaxed);
-                    return (0.0, 0.0);
+                let has_loop = self.loop_enabled && self.loop_end > self.loop_start;
+                if has_loop {
+                    if self.pos >= self.loop_end as f64 {
+                        self.pos = self.loop_start as f64;
+                        self.drums.reset_step_tracker();
+                    }
+                } else {
+                    let end = self.mixer.song_end_frames();
+                    if !self.loop_drums_only && (end == 0 || self.pos >= end as f64) {
+                        self.mode = TransportMode::Stopped;
+                        self.drums.silence_all();
+                        shared.drum_step.store(DRUM_STEP_NONE, Ordering::Relaxed);
+                        shared
+                            .mode
+                            .store(TransportMode::Stopped as u8, Ordering::Relaxed);
+                        shared.playhead_frames.store(end as u64, Ordering::Relaxed);
+                        return (ref_s, ref_s);
+                    }
                 }
                 let (l, r) = if self.loop_drums_only {
                     (0.0, 0.0)
@@ -595,7 +720,10 @@ impl OutputPlaybackState {
                     0.0
                 };
                 self.pos += self.step;
-                (soft_clip(l + dl + click), soft_clip(r + dr + click))
+                (
+                    soft_clip(l + dl + click + ref_s),
+                    soft_clip(r + dr + click + ref_s),
+                )
             }
             TransportMode::Overdubbing => {
                 let (l, r) = self.mixer.mix_raw_stereo_at(self.pos);
@@ -612,7 +740,10 @@ impl OutputPlaybackState {
                     0.0
                 };
                 self.pos += self.step;
-                (soft_clip(l + dl + click), soft_clip(r + dr + click))
+                (
+                    soft_clip(l + dl + click + ref_s),
+                    soft_clip(r + dr + click + ref_s),
+                )
             }
         }
     }
@@ -667,8 +798,13 @@ pub fn start_output_stream(
             &config,
             move |data: &mut [f32], _| {
                 pb.drain_commands(&mut cmd_rx, &shared);
+                let out_muted = shared.output_muted.load(Ordering::Relaxed);
                 for frame in data.chunks_exact_mut(ch_usize) {
-                    let (l, r) = pb.next_stereo_sample(&shared);
+                    let (mut l, mut r) = pb.next_stereo_sample(&shared);
+                    if out_muted {
+                        l = 0.0;
+                        r = 0.0;
+                    }
                     if ch_usize == 1 {
                         frame[0] = 0.5 * (l + r);
                     } else {
@@ -690,8 +826,13 @@ pub fn start_output_stream(
             &config,
             move |data: &mut [i16], _| {
                 pb.drain_commands(&mut cmd_rx, &shared);
+                let out_muted = shared.output_muted.load(Ordering::Relaxed);
                 for frame in data.chunks_exact_mut(ch_usize) {
-                    let (l, r) = pb.next_stereo_sample(&shared);
+                    let (mut l, mut r) = pb.next_stereo_sample(&shared);
+                    if out_muted {
+                        l = 0.0;
+                        r = 0.0;
+                    }
                     if ch_usize == 1 {
                         frame[0] = (0.5 * (l + r) * 32767.0) as i16;
                     } else {
@@ -715,8 +856,13 @@ pub fn start_output_stream(
             &config,
             move |data: &mut [u16], _| {
                 pb.drain_commands(&mut cmd_rx, &shared);
+                let out_muted = shared.output_muted.load(Ordering::Relaxed);
                 for frame in data.chunks_exact_mut(ch_usize) {
-                    let (l, r) = pb.next_stereo_sample(&shared);
+                    let (mut l, mut r) = pb.next_stereo_sample(&shared);
+                    if out_muted {
+                        l = 0.0;
+                        r = 0.0;
+                    }
                     if ch_usize == 1 {
                         frame[0] = ((0.5 * (l + r) * 32767.0) + 32768.0) as u16;
                     } else {
@@ -740,8 +886,13 @@ pub fn start_output_stream(
             &config,
             move |data: &mut [i32], _| {
                 pb.drain_commands(&mut cmd_rx, &shared);
+                let out_muted = shared.output_muted.load(Ordering::Relaxed);
                 for frame in data.chunks_exact_mut(ch_usize) {
-                    let (l, r) = pb.next_stereo_sample(&shared);
+                    let (mut l, mut r) = pb.next_stereo_sample(&shared);
+                    if out_muted {
+                        l = 0.0;
+                        r = 0.0;
+                    }
                     if ch_usize == 1 {
                         frame[0] = (0.5 * (l + r) as f64 * 2_147_483_647.0) as i32;
                     } else {

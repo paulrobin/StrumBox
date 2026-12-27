@@ -15,6 +15,14 @@ use crate::project::{Project, Track};
 const PROJECT_JSON_ENTRY: &str = "project.json";
 const FORMAT_VERSION: u32 = 1;
 
+fn default_loop_start() -> usize {
+    1
+}
+
+fn default_loop_end() -> usize {
+    5
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct ProjectManifest {
     version: u32,
@@ -25,6 +33,12 @@ struct ProjectManifest {
     sync_offset_ms: u32,
     #[serde(default)]
     drums: DrumPattern,
+    #[serde(default)]
+    loop_enabled: bool,
+    #[serde(default = "default_loop_start")]
+    loop_start_bar: usize,
+    #[serde(default = "default_loop_end")]
+    loop_end_bar: usize,
     active_track: usize,
     tracks: Vec<TrackManifest>,
 }
@@ -41,6 +55,8 @@ struct TrackManifest {
     #[serde(default)]
     trim_end: Option<usize>,
     volume: f32,
+    #[serde(default)]
+    pan: f32,
     muted: bool,
     solo: bool,
     /// Path inside the `.sb` ZIP archive (e.g. `"tracks/track_1.wav"`), or `None` if empty.
@@ -55,6 +71,9 @@ pub struct SaveSnapshot {
     pub count_in_enabled: bool,
     pub sync_offset_ms: u32,
     pub drums: DrumPattern,
+    pub loop_enabled: bool,
+    pub loop_start_bar: usize,
+    pub loop_end_bar: usize,
     pub active_track: usize,
     pub tracks: Vec<Track>,
 }
@@ -68,6 +87,9 @@ impl SaveSnapshot {
             count_in_enabled: project.count_in_enabled,
             sync_offset_ms: project.sync_offset_ms,
             drums: project.drums.clone(),
+            loop_enabled: project.loop_enabled,
+            loop_start_bar: project.loop_start_bar,
+            loop_end_bar: project.loop_end_bar,
             active_track: project.active_track,
             tracks: project.tracks.clone(),
         }
@@ -132,6 +154,7 @@ pub fn save_snapshot_sb(snapshot: &SaveSnapshot, path: &Path) -> Result<PathBuf,
             trim_start: track.trim_start,
             trim_end: track.trim_end,
             volume: track.volume,
+            pan: track.pan,
             muted: track.muted,
             solo: track.solo,
             audio_file,
@@ -152,6 +175,9 @@ pub fn save_snapshot_sb(snapshot: &SaveSnapshot, path: &Path) -> Result<PathBuf,
         count_in_enabled: snapshot.count_in_enabled,
         sync_offset_ms: snapshot.sync_offset_ms,
         drums: snapshot.drums.clone(),
+        loop_enabled: snapshot.loop_enabled,
+        loop_start_bar: snapshot.loop_start_bar,
+        loop_end_bar: snapshot.loop_end_bar,
         active_track: snapshot.active_track,
         tracks: track_manifests,
     };
@@ -200,6 +226,7 @@ pub fn load_project_sb(path: &Path) -> Result<Project, String> {
         let mut track = Track::new(tm.id, tm.name, tm.color_index);
         track.is_backing = tm.is_backing;
         track.volume = tm.volume.clamp(0.0, 1.5);
+        track.pan = tm.pan.clamp(-1.0, 1.0);
         track.muted = tm.muted;
         track.solo = tm.solo;
 
@@ -229,6 +256,9 @@ pub fn load_project_sb(path: &Path) -> Result<Project, String> {
         manifest.count_in_enabled,
         manifest.sync_offset_ms,
         manifest.drums,
+        manifest.loop_enabled,
+        manifest.loop_start_bar,
+        manifest.loop_end_bar,
         tracks,
         manifest.active_track,
         path.to_path_buf(),
@@ -438,9 +468,13 @@ mod tests {
         // Track 0: mono guitar starting at frame 500 with non-destructive crop offsets
         p.tracks[0].name = "Rhythm Crunch".into();
         p.tracks[0].volume = 0.92;
+        p.tracks[0].pan = -0.5;
         p.tracks[0].set_stereo_audio(500, vec![0.1; 10_000], None);
         p.tracks[0].trim_start = 1_000;
         p.tracks[0].trim_end = Some(8_000);
+        p.loop_enabled = true;
+        p.loop_start_bar = 2;
+        p.loop_end_bar = 6;
 
         // Track 1: empty muted track
         p.tracks[1].muted = true;
@@ -476,6 +510,10 @@ mod tests {
         assert_eq!(loaded.tracks[0].trim_end, Some(8_000));
         assert_eq!(loaded.tracks[0].visible_len(), 7_000);
         assert!((loaded.tracks[0].volume - 0.92).abs() < 1e-5);
+        assert!((loaded.tracks[0].pan - (-0.5)).abs() < 1e-5);
+        assert!(loaded.loop_enabled);
+        assert_eq!(loaded.loop_start_bar, 2);
+        assert_eq!(loaded.loop_end_bar, 6);
         assert_eq!(loaded.tracks[0].samples.len(), 10_000);
         assert!(!loaded.tracks[0].is_stereo());
 

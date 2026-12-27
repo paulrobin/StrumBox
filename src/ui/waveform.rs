@@ -6,7 +6,7 @@ use crate::project::Track;
 use super::theme;
 
 /// Shared horizontal time scale used across the top bar ruler and every track lane
-/// so all bars, beats, clips, and the playhead line up vertically.
+/// so all bars, beats, clips, loop markers, and the playhead line up vertically.
 #[derive(Debug, Clone, Copy)]
 pub struct TimelineScale {
     pub needed_bars: usize,
@@ -79,17 +79,20 @@ pub struct LaneAction {
     pub drag_started: Option<ClipDragStart>,
 }
 
-/// Draw the shared top bar ruler (`Bar 1`, `Bar 2`, ...) with clickable/draggable playhead cap.
+/// Draw the shared top bar ruler (`Bar 1`, `Bar 2`, ...) with A-B loop highlight bar and clickable playhead.
 /// Returns `Some(frame)` when the user clicks or drags the ruler to seek.
+#[allow(clippy::too_many_arguments)]
 pub fn show_timeline_ruler(
     ui: &mut egui::Ui,
+    timeline_width: f32,
     scale: TimelineScale,
     playhead_frames: usize,
     max_seek_frame: usize,
     allow_seek: bool,
     snap_guide_frame: Option<usize>,
+    loop_range: Option<(usize, usize)>,
 ) -> Option<usize> {
-    let desired = egui::vec2(ui.available_width().max(320.0), 32.0);
+    let desired = egui::vec2(timeline_width.max(320.0), 32.0);
     let sense = if allow_seek {
         egui::Sense::click_and_drag()
     } else {
@@ -100,12 +103,44 @@ pub fn show_timeline_ruler(
 
     painter.rect_filled(rect, CornerRadius::ZERO, theme::SUBTLE_BG);
 
+    // Highlight A-B Loop section band on the top ruler when Loop is ON
+    if let Some((ls, le)) = loop_range {
+        if le > ls {
+            let lx0 = scale.frame_to_x(ls, rect);
+            let lx1 = scale.frame_to_x(le, rect);
+            if lx1 > lx0 + 2.0 {
+                let loop_rect = Rect::from_min_max(
+                    Pos2::new(lx0, rect.top() + 2.0),
+                    Pos2::new(lx1, rect.bottom() - 2.0),
+                );
+                painter.rect_filled(
+                    loop_rect,
+                    CornerRadius::same(6),
+                    Color32::from_rgba_unmultiplied(0x10, 0xB9, 0x81, 55),
+                );
+                painter.rect_stroke(
+                    loop_rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.5_f32, theme::PLAY_GREEN),
+                    StrokeKind::Inside,
+                );
+                if loop_rect.width() >= 54.0 {
+                    painter.text(
+                        Pos2::new(loop_rect.right() - 6.0, loop_rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        "LOOP",
+                        FontId::proportional(10.5),
+                        Color32::from_rgb(0x04, 0x78, 0x57),
+                    );
+                }
+            }
+        }
+    }
+
     let bar_width = rect.width() / scale.needed_bars as f32;
-    let label_step = if scale.needed_bars > 48 {
-        8
-    } else if scale.needed_bars > 24 {
+    let label_step = if bar_width < 22.0 {
         4
-    } else if scale.needed_bars > 14 {
+    } else if bar_width < 40.0 {
         2
     } else {
         1
@@ -165,17 +200,22 @@ pub fn show_timeline_ruler(
     if allow_seek && (response.clicked() || response.dragged()) {
         if let Some(pos) = response.interact_pointer_pos() {
             let target = scale.x_to_frame(pos.x, rect);
-            return Some(target.min(max_seek_frame));
+            return Some(if max_seek_frame > 0 {
+                target.min(max_seek_frame)
+            } else {
+                target
+            });
         }
     }
     None
 }
 
 /// Draw one color-coded track waveform lane aligned to `scale`, with interactive
-/// drag-to-move body and left/right non-destructive crop handles.
+/// drag-to-move body, left/right non-destructive crop handles, and A-B loop wash.
 #[allow(clippy::too_many_arguments)]
 pub fn show_track_lane(
     ui: &mut egui::Ui,
+    timeline_width: f32,
     track: &Track,
     scale: TimelineScale,
     playhead_frames: usize,
@@ -185,8 +225,9 @@ pub fn show_track_lane(
     allow_edit: bool,
     active_drag_kind: Option<ClipDragKind>,
     snap_guide_frame: Option<usize>,
+    loop_range: Option<(usize, usize)>,
 ) -> LaneAction {
-    let desired = egui::vec2(ui.available_width().max(320.0), 96.0);
+    let desired = egui::vec2(timeline_width.max(320.0), 104.0);
     let (rect, lane_response) = ui.allocate_exact_size(desired, egui::Sense::click());
     let painter = ui.painter_at(rect);
 
@@ -201,11 +242,26 @@ pub fn show_track_lane(
     };
     painter.rect_filled(rect, CornerRadius::ZERO, lane_bg);
 
+    // Subtle emerald wash across the active A-B loop region
+    if let Some((ls, le)) = loop_range {
+        if le > ls {
+            let lx0 = scale.frame_to_x(ls, rect);
+            let lx1 = scale.frame_to_x(le, rect);
+            if lx1 > lx0 + 1.0 {
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(lx0, rect.top()), Pos2::new(lx1, rect.bottom())),
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(0x10, 0xB9, 0x81, 18),
+                );
+            }
+        }
+    }
+
     // Subtle bar & beat grid lines
     let bar_width = rect.width() / scale.needed_bars as f32;
-    let bar_step = if scale.needed_bars > 48 {
+    let bar_step = if bar_width < 18.0 {
         4
-    } else if scale.needed_bars > 24 {
+    } else if bar_width < 32.0 {
         2
     } else {
         1
@@ -213,7 +269,7 @@ pub fn show_track_lane(
 
     for bar in 0..scale.needed_bars {
         let x = rect.left() + bar as f32 * bar_width;
-        if bar_width >= 48.0 {
+        if bar_width >= 44.0 {
             for beat in 1..4 {
                 let bx = x + (beat as f32 / 4.0) * bar_width;
                 painter.line_segment(
@@ -279,7 +335,6 @@ pub fn show_track_lane(
             select_track = true;
         }
     } else {
-        // Position clip accurately from track.start_frame to track.end_frame()
         let x0 = scale.frame_to_x(track.start_frame, inner_rect);
         let x1 = scale
             .frame_to_x(track.end_frame(), inner_rect)
@@ -290,7 +345,6 @@ pub fn show_track_lane(
             Pos2::new(x1, inner_rect.bottom()),
         );
 
-        // Interactive zones: Left Crop Handle, Right Crop Handle, and Move Body
         let handle_w = (audio_rect.width() * 0.22).clamp(6.0, 12.0);
         let left_handle_rect = Rect::from_min_max(
             audio_rect.min,
@@ -302,7 +356,10 @@ pub fn show_track_lane(
         );
         let body_rect = Rect::from_min_max(
             Pos2::new(left_handle_rect.right(), audio_rect.top()),
-            Pos2::new(right_handle_rect.left().max(left_handle_rect.right()), audio_rect.bottom()),
+            Pos2::new(
+                right_handle_rect.left().max(left_handle_rect.right()),
+                audio_rect.bottom(),
+            ),
         );
 
         let mut left_hover = false;
@@ -377,7 +434,6 @@ pub fn show_track_lane(
             }
         }
 
-        // Clicking empty timeline space outside the clip still selects a guitar track
         if !track.is_backing && lane_response.clicked() && drag_started.is_none() {
             select_track = true;
         }
@@ -406,7 +462,6 @@ pub fn show_track_lane(
 
         painter.rect_filled(audio_rect, CornerRadius::same(10), fill);
 
-        // Center zero-line
         let mid_y = audio_rect.center().y;
         painter.line_segment(
             [
@@ -419,7 +474,6 @@ pub fn show_track_lane(
             ),
         );
 
-        // Draw waveform peaks from visible (trimmed) slice
         let wf_inner = audio_rect.shrink2(egui::vec2(8.0, 6.0));
         if wf_inner.width() > 2.0 {
             let bar_pitch = 4.0_f32;
@@ -477,7 +531,6 @@ pub fn show_track_lane(
             }
         }
 
-        // Visual left & right crop handle tabs (subtle when idle, bold on hover/drag)
         if allow_edit && !is_recording_this && audio_rect.width() >= 22.0 {
             let draw_handle = |edge_rect: Rect, active_h: bool, is_left: bool| {
                 if active_h {
@@ -529,11 +582,17 @@ pub fn show_track_lane(
             draw_handle(right_handle_rect, right_hover, false);
         }
 
-        // Clip outer border
         painter.rect_stroke(
             audio_rect,
             CornerRadius::same(10),
-            Stroke::new(if active_drag_kind.is_some() { 2.0_f32 } else { 1.5_f32 }, border),
+            Stroke::new(
+                if active_drag_kind.is_some() {
+                    2.0_f32
+                } else {
+                    1.5_f32
+                },
+                border,
+            ),
             StrokeKind::Inside,
         );
     }
@@ -558,7 +617,24 @@ pub fn show_track_lane(
         );
     }
 
-    // Optional bright sky-blue snap guide line slicing vertically while dragging/cropping
+    // Loop boundary vertical emerald guides
+    if let Some((ls, le)) = loop_range {
+        if le > ls {
+            let lx0 = scale.frame_to_x(ls, rect);
+            let lx1 = scale.frame_to_x(le, rect);
+            let col = Color32::from_rgba_unmultiplied(0x10, 0xB9, 0x81, 150);
+            painter.line_segment(
+                [Pos2::new(lx0, rect.top()), Pos2::new(lx0, rect.bottom())],
+                Stroke::new(1.5_f32, col),
+            );
+            painter.line_segment(
+                [Pos2::new(lx1, rect.top()), Pos2::new(lx1, rect.bottom())],
+                Stroke::new(1.5_f32, col),
+            );
+        }
+    }
+
+    // Snap guide line while dragging/cropping
     if let Some(gf) = snap_guide_frame {
         let gx = scale.frame_to_x(gf, inner_rect);
         painter.line_segment(
