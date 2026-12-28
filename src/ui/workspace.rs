@@ -257,7 +257,7 @@ impl StrumBoxApp {
                             });
 
                             // RIGHT SCROLLABLE COLUMN: SECTIONS + RULER + LANES
-                            let h_scroll_out = egui::ScrollArea::horizontal()
+                            egui::ScrollArea::horizontal()
                                 .id_salt("timeline_h_scroll")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
@@ -279,7 +279,7 @@ impl StrumBoxApp {
                                             zoomed_timeline_width,
                                             scale,
                                             playhead_frames,
-                                            total_frames.max(loop_end_frame),
+                                            scale.visible_frames,
                                             !busy && self.clip_drag.is_none(),
                                             snap_guide,
                                             loop_range,
@@ -314,10 +314,18 @@ impl StrumBoxApp {
                                                     }
                                                 });
 
+                                            let is_drop_target = self.clip_drag.as_ref().is_some_and(
+                                                |d| {
+                                                    d.kind == ClipDragKind::Move
+                                                        && d.target_track_idx == Some(idx)
+                                                        && d.track_idx != idx
+                                                },
+                                            );
                                             let lane_action = waveform::show_track_lane(
                                                 ui,
                                                 zoomed_timeline_width,
                                                 track,
+                                                &self.project.tracks,
                                                 scale,
                                                 playhead_frames,
                                                 is_recording_this,
@@ -325,6 +333,7 @@ impl StrumBoxApp {
                                                 is_audible,
                                                 !busy,
                                                 idx + 1 == track_count,
+                                                is_drop_target,
                                                 this_selected_clip,
                                                 this_drag,
                                                 snap_guide,
@@ -351,10 +360,11 @@ impl StrumBoxApp {
                                         }
                                     });
                                 });
-                            self.timeline_viewport_rect = Some(h_scroll_out.inner_rect);
                         });
                     });
             });
+
+        self.first_lane_top_y = first_track_top_y;
 
         // Live vertical track reorder drag indicator & drop handler
         self.update_track_reorder_drag(
@@ -403,6 +413,7 @@ impl StrumBoxApp {
                             }
                             _ => c.start_frame,
                         }),
+                        target_track_idx: Some(idx),
                     });
                 }
             }

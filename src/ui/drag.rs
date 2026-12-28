@@ -1,10 +1,10 @@
 use eframe::egui;
 
 use crate::audio::resampler::INTERNAL_SAMPLE_RATE;
-use crate::project::{Clip, MIN_CLIP_FRAMES};
+use crate::project::{resolve_non_overlapping_start, Clip, MIN_CLIP_FRAMES};
 
 use super::waveform::ClipDragKind;
-use super::StrumBoxApp;
+use super::{StrumBoxApp, TRACK_ROW_HEIGHT};
 /// Active interactive drag gesture for moving, cropping, or fading one clip on the timeline.
 pub(super) struct ClipDragState {
     pub(super) track_idx: usize,
@@ -21,6 +21,8 @@ pub(super) struct ClipDragState {
     pub(super) orig_fade_in: usize,
     pub(super) orig_fade_out: usize,
     pub(super) guide_frame: Option<usize>,
+    /// Target track index when dragging a clip vertically onto another track lane.
+    pub(super) target_track_idx: Option<usize>,
 }
 
 impl StrumBoxApp {
@@ -31,8 +33,10 @@ impl StrumBoxApp {
         };
 
         let pointer_down = ctx.input(|i| i.pointer.primary_down());
-        let pointer_x =
-            ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()).map(|p| p.x));
+        let pointer_pos =
+            ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()));
+        let pointer_x = pointer_pos.map(|p| p.x);
+        let pointer_y = pointer_pos.map(|p| p.y);
         let shift_held = ctx.input(|i| i.modifiers.shift);
         let alt_held = ctx.input(|i| i.modifiers.alt);
         let do_snap = self.project.snap_to_beat ^ shift_held;
@@ -41,17 +45,33 @@ impl StrumBoxApp {
         if drag.track_idx < self.project.tracks.len()
             && self.project.tracks[drag.track_idx].id == drag.track_id
         {
+            // Track vertical hover over other track lanes during a Move drag
+            if drag.kind == ClipDragKind::Move && self.project.tracks.len() > 1 {
+                if let (Some(py), Some(top_y)) = (pointer_y, self.first_lane_top_y) {
+                    let max_idx = self.project.tracks.len() as isize - 1;
+                    let idx = (((py - top_y) / TRACK_ROW_HEIGHT).floor() as isize)
+                        .clamp(0, max_idx) as usize;
+                    drag.target_track_idx = Some(idx);
+                }
+            } else {
+                drag.target_track_idx = Some(drag.track_idx);
+            }
+
             if let Some(cur_x) = pointer_x {
                 let delta_px = cur_x - drag.anchor_x;
                 let delta_frames =
                     ((delta_px / drag.lane_width.max(1.0)) * drag.frozen_visible_frames as f32)
                         .round() as i64;
 
-                // Collect magnetic snap edges from all other clips on the same track
-                let neighbor_edges: Vec<(usize, usize)> = self.project.tracks[drag.track_idx]
+                // Collect magnetic snap edges from all other clips on the target lane
+                let snap_track_idx = drag
+                    .target_track_idx
+                    .filter(|&i| i < self.project.tracks.len())
+                    .unwrap_or(drag.track_idx);
+                let neighbor_edges: Vec<(usize, usize)> = self.project.tracks[snap_track_idx]
                     .clips
                     .iter()
-                    .filter(|c| c.id != drag.clip_id && !c.is_empty())
+                    .filter(|c| !(snap_track_idx == drag.track_idx && c.id == drag.clip_id) && !c.is_empty())
                     .map(|c| (c.start_frame, c.end_frame()))
                     .collect();
                 let magnet_frames =
@@ -115,10 +135,25 @@ impl StrumBoxApp {
                                 }
                             }
 
+                            // Prevent overlapping any other clip on the target lane
+                            let vis_len = clip.visible_len();
+                            let resolved =
+                                resolve_non_overlapping_start(new_start, vis_len, &neighbor_edges);
+                            if resolved != new_start {
+                                new_start = resolved;
+                                guide = resolved;
+                            }
+
                             clip.start_frame = new_start;
                             drag.guide_frame = Some(guide);
                         }
                         ClipDragKind::TrimLeft => {
+                            let prev_end = neighbor_edges
+                                .iter()
+                                .filter(|&&(_, e)| e <= drag.orig_start_frame)
+                                .map(|&(_, e)| e)
+                                .max()
+                                .unwrap_or(0);
                             let max_trim_start = orig_end.saturating_sub(min_len);
                             if delta_frames < 0
                                 && drag.orig_start_frame == 0
@@ -131,16 +166,17 @@ impl StrumBoxApp {
                                 drag.guide_frame = Some(0);
                             } else {
                                 let raw_left =
-                                    (drag.orig_start_frame as i64 + delta_frames).max(0) as usize;
+                                    (drag.orig_start_frame as i64 + delta_frames).max(prev_end as i64) as usize;
                                 let target_left = if do_snap {
-                                    Self::snap_frame(raw_left, bpm, 2.0)
+                                    Self::snap_frame(raw_left, bpm, 2.0).max(prev_end)
                                 } else {
                                     raw_left
                                 };
                                 let mut applied =
                                     target_left as i64 - drag.orig_start_frame as i64;
-                                let min_delta =
-                                    -(drag.orig_trim_start.min(drag.orig_start_frame) as i64);
+                                let max_left_shift =
+                                    drag.orig_trim_start.min(drag.orig_start_frame.saturating_sub(prev_end));
+                                let min_delta = -(max_left_shift as i64);
                                 let max_delta =
                                     (max_trim_start as i64) - (drag.orig_trim_start as i64);
                                 applied = applied.clamp(min_delta, max_delta);
@@ -155,14 +191,24 @@ impl StrumBoxApp {
                         ClipDragKind::TrimRight => {
                             let orig_vis_len = orig_end.saturating_sub(drag.orig_trim_start);
                             let orig_right_timeline = drag.orig_start_frame + orig_vis_len;
-                            let raw_right =
-                                (orig_right_timeline as i64 + delta_frames).max(0) as usize;
+                            let next_start = neighbor_edges
+                                .iter()
+                                .filter(|&&(s, _)| s >= orig_right_timeline)
+                                .map(|&(s, _)| s)
+                                .min()
+                                .unwrap_or(usize::MAX);
+                            let raw_right = ((orig_right_timeline as i64 + delta_frames).max(0)
+                                as usize)
+                                .min(next_start);
                             let target_right = if do_snap {
-                                Self::snap_frame(raw_right, bpm, 2.0)
+                                Self::snap_frame(raw_right, bpm, 2.0).min(next_start)
                             } else {
                                 raw_right
                             };
-                            let new_vis_len = target_right.saturating_sub(drag.orig_start_frame);
+                            let max_vis_len = next_start.saturating_sub(drag.orig_start_frame);
+                            let new_vis_len = target_right
+                                .saturating_sub(drag.orig_start_frame)
+                                .min(max_vis_len);
                             let new_trim_end = (drag.orig_trim_start + new_vis_len)
                                 .clamp(drag.orig_trim_start + min_len, total_len);
                             clip.trim_end = if new_trim_end >= total_len {
@@ -202,49 +248,77 @@ impl StrumBoxApp {
         } else if drag.track_idx < self.project.tracks.len()
             && self.project.tracks[drag.track_idx].id == drag.track_id
         {
-            let t = &self.project.tracks[drag.track_idx];
-            if let Some(c) = t.clip_by_id(drag.clip_id) {
-                let changed = c.start_frame != drag.orig_start_frame
-                    || c.trim_start != drag.orig_trim_start
-                    || c.trim_end != drag.orig_trim_end
-                    || c.fade_in_frames != drag.orig_fade_in
-                    || c.fade_out_frames != drag.orig_fade_out;
+            let cross_dst_idx = drag
+                .target_track_idx
+                .filter(|&dst| {
+                    drag.kind == ClipDragKind::Move
+                        && dst != drag.track_idx
+                        && dst < self.project.tracks.len()
+                });
 
-                if changed {
-                    let t_name = t.name.clone();
-                    let new_start = c.start_frame;
-                    let new_dur = c.duration_seconds();
-                    let new_fi = c.fade_in_frames as f64 / INTERNAL_SAMPLE_RATE as f64;
-                    let new_fo = c.fade_out_frames as f64 / INTERNAL_SAMPLE_RATE as f64;
-                    let desc = match drag.kind {
-                        ClipDragKind::Move => format!("move clip on \"{t_name}\""),
-                        ClipDragKind::TrimLeft | ClipDragKind::TrimRight => {
-                            format!("crop clip on \"{t_name}\"")
-                        }
-                        ClipDragKind::FadeIn => format!("fade-in on \"{t_name}\""),
-                        ClipDragKind::FadeOut => format!("fade-out on \"{t_name}\""),
-                    };
-                    self.project
-                        .push_captured_clips_undo(drag.track_id, drag.orig_clips, desc);
-                    self.project.dirty = true;
-                    self.mix_dirty = true;
-                    self.sync_mix_to_audio();
+            if let Some(dst_idx) = cross_dst_idx {
+                if let Some(new_start) = self.project.tracks[drag.track_idx]
+                    .clip_by_id(drag.clip_id)
+                    .map(|c| c.start_frame)
+                {
+                    let dst_id = self.project.tracks[dst_idx].id;
+                    if let Some(msg) = self.project.finish_move_clip_to_track(
+                        drag.track_id,
+                        drag.clip_id,
+                        drag.orig_clips,
+                        dst_id,
+                        new_start,
+                    ) {
+                        self.mix_dirty = true;
+                        self.sync_mix_to_audio();
+                        self.status_notice = Some(msg);
+                    }
+                }
+            } else {
+                let t = &self.project.tracks[drag.track_idx];
+                if let Some(c) = t.clip_by_id(drag.clip_id) {
+                    let changed = c.start_frame != drag.orig_start_frame
+                        || c.trim_start != drag.orig_trim_start
+                        || c.trim_end != drag.orig_trim_end
+                        || c.fade_in_frames != drag.orig_fade_in
+                        || c.fade_out_frames != drag.orig_fade_out;
 
-                    self.status_notice = Some(match drag.kind {
-                        ClipDragKind::Move => format!(
-                            "Moved clip on \"{t_name}\" to {}",
-                            self.format_bar_beat(new_start)
-                        ),
-                        ClipDragKind::TrimLeft | ClipDragKind::TrimRight => {
-                            format!("Cropped clip on \"{t_name}\" (now {new_dur:.1}s)")
-                        }
-                        ClipDragKind::FadeIn => {
-                            format!("Set Fade-In on \"{t_name}\" to {new_fi:.2}s")
-                        }
-                        ClipDragKind::FadeOut => {
-                            format!("Set Fade-Out on \"{t_name}\" to {new_fo:.2}s")
-                        }
-                    });
+                    if changed {
+                        let t_name = t.name.clone();
+                        let new_start = c.start_frame;
+                        let new_dur = c.duration_seconds();
+                        let new_fi = c.fade_in_frames as f64 / INTERNAL_SAMPLE_RATE as f64;
+                        let new_fo = c.fade_out_frames as f64 / INTERNAL_SAMPLE_RATE as f64;
+                        let desc = match drag.kind {
+                            ClipDragKind::Move => format!("move clip on \"{t_name}\""),
+                            ClipDragKind::TrimLeft | ClipDragKind::TrimRight => {
+                                format!("crop clip on \"{t_name}\"")
+                            }
+                            ClipDragKind::FadeIn => format!("fade-in on \"{t_name}\""),
+                            ClipDragKind::FadeOut => format!("fade-out on \"{t_name}\""),
+                        };
+                        self.project
+                            .push_captured_clips_undo(drag.track_id, drag.orig_clips, desc);
+                        self.project.dirty = true;
+                        self.mix_dirty = true;
+                        self.sync_mix_to_audio();
+
+                        self.status_notice = Some(match drag.kind {
+                            ClipDragKind::Move => format!(
+                                "Moved clip on \"{t_name}\" to {}",
+                                self.format_bar_beat(new_start)
+                            ),
+                            ClipDragKind::TrimLeft | ClipDragKind::TrimRight => {
+                                format!("Cropped clip on \"{t_name}\" (now {new_dur:.1}s)")
+                            }
+                            ClipDragKind::FadeIn => {
+                                format!("Set Fade-In on \"{t_name}\" to {new_fi:.2}s")
+                            }
+                            ClipDragKind::FadeOut => {
+                                format!("Set Fade-Out on \"{t_name}\" to {new_fo:.2}s")
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -304,21 +378,29 @@ impl StrumBoxApp {
         self.status_notice = None;
         let active_idx = self.project.ensure_guitar_record_target();
         let total_before = self.project.total_frames();
+        let track_end = self.project.tracks[active_idx].end_frame();
 
-        let mut start_frame = self.audio.playhead_frames();
-        if total_before == 0 || start_frame >= total_before {
-            start_frame = 0;
-        }
+        // If this track already has clips, append at (or after) the end of the current clips
+        // so a new recording never overlays on top of an existing clip on the same track.
+        let start_frame = if total_before == 0 {
+            0
+        } else {
+            self.audio.playhead_frames().max(track_end)
+        };
         self.record_start_frame = start_frame;
 
         self.project.push_track_clips_undo(active_idx, "recording");
 
         let target_id = self.project.tracks[active_idx].id;
         let target_name = self.project.tracks[active_idx].name.clone();
-        let has_backing = self.project.has_other_audible_audio(target_id);
+        let has_existing_audio = self.project.has_other_audible_audio(target_id)
+            || (!self.project.tracks[active_idx].is_empty()
+                && self.project.is_track_audible(active_idx));
         let count_in = self.project.count_in_enabled && self.audio.output_rate.is_some();
-        let apply_sync =
-            has_backing || self.project.click_enabled || count_in || self.project.drums.enabled;
+        let apply_sync = has_existing_audio
+            || self.project.click_enabled
+            || count_in
+            || self.project.drums.enabled;
 
         self.project
             .prepare_track_for_recording(active_idx, start_frame);
@@ -332,7 +414,7 @@ impl StrumBoxApp {
 
         match self.audio.start_overdub(
             start_frame,
-            target_id,
+            None,
             self.project.sync_offset_ms,
             apply_sync,
             count_in,
@@ -343,9 +425,9 @@ impl StrumBoxApp {
                 if count_in {
                     self.status_notice =
                         Some(format!("Counting in 4 beats for \"{target_name}\"..."));
-                } else if has_backing {
+                } else if has_existing_audio {
                     self.status_notice = Some(format!(
-                        "Overdubbing \"{target_name}\" while playing your other tracks!"
+                        "Recording new clip on \"{target_name}\"..."
                     ));
                 } else {
                     self.status_notice = Some(format!("Recording \"{target_name}\"..."));
@@ -393,6 +475,10 @@ impl StrumBoxApp {
                     .append_recording_samples(&self.incoming_scratch);
             }
             self.project.active_track_mut().clamp_all_bounds();
+            self.project
+                .active_track_mut()
+                .clips
+                .sort_by_key(|c| c.start_frame);
             self.project.dirty = true;
             self.mix_dirty = true;
             self.sync_mix_to_audio();

@@ -1,6 +1,6 @@
 [package]
 name = "strumbox"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "Simple, bright multi-track guitar recorder for Windows WASAPI"
 

@@ -443,7 +443,7 @@ impl AudioEngine {
     pub fn start_overdub(
         &mut self,
         start_frame: usize,
-        target_track_id: usize,
+        exclude_track_id: Option<usize>,
         sync_offset_ms: u32,
         apply_sync_offset: bool,
         count_in: bool,
@@ -483,7 +483,7 @@ impl AudioEngine {
             }
             self.send_output_cmd(OutputCommand::StartOverdub {
                 start_frame,
-                exclude_track_id: target_track_id,
+                exclude_track_id,
                 count_in,
             });
         } else {

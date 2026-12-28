@@ -210,3 +210,44 @@ fn same_take(a: &Clip, b: &Clip) -> bool {
         _ => false,
     }
 }
+
+/// Resolve the nearest non-overlapping `start_frame` for a clip of length `clip_len`
+/// given existing clip intervals `(start, end)` on the same track.
+pub fn resolve_non_overlapping_start(
+    desired: usize,
+    clip_len: usize,
+    others: &[(usize, usize)],
+) -> usize {
+    if clip_len == 0 || others.is_empty() {
+        return desired;
+    }
+    let mut sorted: Vec<(usize, usize)> = others.iter().copied().filter(|(s, e)| e > s).collect();
+    if sorted.is_empty() {
+        return desired;
+    }
+    sorted.sort_by_key(|&(s, _)| s);
+
+    let mut best_start = sorted.last().map(|&(_, e)| e).unwrap_or(0);
+    let mut best_dist = usize::MAX;
+    let mut cursor = 0usize;
+
+    for &(os, oe) in &sorted {
+        if os > cursor && os - cursor >= clip_len {
+            let max_s = os - clip_len;
+            let cand = desired.clamp(cursor, max_s);
+            let dist = cand.abs_diff(desired);
+            if dist < best_dist {
+                best_dist = dist;
+                best_start = cand;
+            }
+        }
+        cursor = cursor.max(oe);
+    }
+
+    let tail_cand = desired.max(cursor);
+    if tail_cand.abs_diff(desired) < best_dist {
+        best_start = tail_cand;
+    }
+
+    best_start
+}

@@ -27,6 +27,13 @@ pub enum UndoAction {
         to: usize,
         description: String,
     },
+    MoveClipBetweenTracks {
+        src_track_id: usize,
+        src_prev_clips: Vec<Clip>,
+        dst_track_id: usize,
+        dst_prev_clips: Vec<Clip>,
+        description: String,
+    },
     RestoreSections {
         prev_sections: Vec<SectionMarker>,
         description: String,
@@ -40,6 +47,7 @@ impl UndoAction {
             Self::RestoreDeletedTrack { description, .. } => description,
             Self::RemoveAddedTrack { description, .. } => description,
             Self::MoveTrack { description, .. } => description,
+            Self::MoveClipBetweenTracks { description, .. } => description,
             Self::RestoreSections { description, .. } => description,
         }
     }
@@ -151,6 +159,24 @@ impl Project {
                         self.active_track = new_active;
                     }
                 }
+                Some(format!("Undid {description}"))
+            }
+            UndoAction::MoveClipBetweenTracks {
+                src_track_id,
+                src_prev_clips,
+                dst_track_id,
+                dst_prev_clips,
+                description,
+            } => {
+                if let Some(src) = self.tracks.iter_mut().find(|t| t.id == src_track_id) {
+                    src.clips = src_prev_clips;
+                    src.clamp_all_bounds();
+                }
+                if let Some(dst) = self.tracks.iter_mut().find(|t| t.id == dst_track_id) {
+                    dst.clips = dst_prev_clips;
+                    dst.clamp_all_bounds();
+                }
+                self.selected_clip = None;
                 Some(format!("Undid {description}"))
             }
             UndoAction::RestoreSections {

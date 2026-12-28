@@ -105,7 +105,7 @@ pub enum OutputCommand {
     Play,
     StartOverdub {
         start_frame: usize,
-        exclude_track_id: usize,
+        exclude_track_id: Option<usize>,
         count_in: bool,
     },
     StartCalibration,

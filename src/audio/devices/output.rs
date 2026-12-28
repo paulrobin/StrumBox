@@ -269,7 +269,7 @@ impl OutputPlaybackState {
                     exclude_track_id,
                     count_in,
                 } => {
-                    self.mixer.set_recording_exclude(Some(exclude_track_id));
+                    self.mixer.set_recording_exclude(exclude_track_id);
                     self.pos = start_frame as f64;
                     self.pending_record_start = start_frame;
                     self.loop_drums_only = false;

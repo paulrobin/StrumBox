@@ -45,6 +45,7 @@ pub(super) fn show_track_lane(
     ui: &mut egui::Ui,
     timeline_width: f32,
     track: &Track,
+    all_tracks: &[Track],
     scale: TimelineScale,
     playhead_frames: usize,
     is_recording_this: bool,
@@ -52,6 +53,7 @@ pub(super) fn show_track_lane(
     is_audible: bool,
     allow_edit: bool,
     is_last_track: bool,
+    is_drop_target: bool,
     selected_clip_id: Option<usize>,
     active_drag: Option<(usize, ClipDragKind)>,
     snap_guide_frame: Option<usize>,
@@ -262,7 +264,7 @@ pub(super) fn show_track_lane(
                             CursorIcon::Grab
                         })
                         .on_hover_text(
-                            "Drag to slide • Top corners to Fade • Right-click for clip menu",
+                            "Drag left/right to slide • Drag up/down to move to another track • Right-click for clip menu",
                         );
                     let clicked_frame = body_resp
                         .interact_pointer_pos()
@@ -270,6 +272,7 @@ pub(super) fn show_track_lane(
                     attach_clip_context_menu(
                         &body_resp,
                         track,
+                        all_tracks,
                         clip,
                         clicked_frame,
                         allow_edit && !is_recording_this,
@@ -438,8 +441,32 @@ pub(super) fn show_track_lane(
         StrokeKind::Inside,
     );
 
-    // Active-lane subtle inner highlight
-    if is_active && !track.is_backing {
+    // Cross-track clip drop target highlight (when dragging a clip vertically from another lane)
+    if is_drop_target {
+        painter.rect_filled(
+            rect,
+            lane_radius,
+            Color32::from_rgba_unmultiplied(0x38, 0xBD, 0xF8, 34),
+        );
+        painter.rect_stroke(
+            rect,
+            lane_radius,
+            Stroke::new(2.5_f32, theme::SKY_BLUE),
+            StrokeKind::Inside,
+        );
+        let pill_rect = Rect::from_center_size(
+            Pos2::new(rect.center().x, rect.top() + 14.0),
+            egui::vec2(210.0, 20.0),
+        );
+        painter.rect_filled(pill_rect, CornerRadius::same(8), theme::SKY_BLUE);
+        painter.text(
+            pill_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("Drop clip onto \"{}\"", track.name),
+            FontId::proportional(11.0),
+            Color32::WHITE,
+        );
+    } else if is_active && !track.is_backing {
         let hl = if is_recording_this {
             theme::RECORD_RED
         } else {

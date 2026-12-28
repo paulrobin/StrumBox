@@ -211,7 +211,7 @@ impl StrumBoxApp {
                                 .fill(Color32::TRANSPARENT)
                                 .min_size(egui::vec2(44.0, 24.0)),
                             )
-                            .on_hover_text("Click to reset zoom to 100%")
+                            .on_hover_text("Click to reset zoom to 100% (Ctrl+Wheel to zoom)")
                             .clicked()
                         {
                             self.timeline_zoom = 1.0;

@@ -82,8 +82,8 @@ pub struct StrumBoxApp {
     tuner: TunerUiState,
     /// Horizontal timeline zoom multiplier (`0.25` = zoomed out 4x, `1.0` = fit, up to `8.0`).
     timeline_zoom: f32,
-    /// Cached screen rect of the right-hand waveform timeline area (for mouse-wheel zoom capture).
-    timeline_viewport_rect: Option<egui::Rect>,
+    /// Cached screen Y of Track 0's lane top edge (for dragging clips vertically between tracks).
+    first_lane_top_y: Option<f32>,
     /// True when Dark Mode studio theme is active.
     dark_mode: bool,
     /// Non-blocking boot-up check for a newer GitHub Release.
@@ -151,7 +151,7 @@ impl StrumBoxApp {
             fx_drawer_track_id: None,
             tuner: TunerUiState::new(),
             timeline_zoom: 1.0,
-            timeline_viewport_rect: None,
+            first_lane_top_y: None,
             dark_mode: true,
             update_check_rx: Some(updater::spawn_update_check()),
             available_update: None,
@@ -361,27 +361,23 @@ impl eframe::App for StrumBoxApp {
             }
         }
 
-        // 3. Mouse wheel timeline zoom at exact 5% intervals (25%..800%)
+        // 3. Ctrl + Mouse Wheel timeline zoom at exact 5% intervals (25%..800%)
+        // Plain mouse wheel is left untouched so vertical track scrolling works smoothly!
         let popup_open = self.show_sync_window
             || self.marker_dialog_bar.is_some()
             || self.pending_confirm.is_some()
             || self.tuner.open;
-        let pointer_over_timeline = !popup_open
-            && self.timeline_viewport_rect.map_or(false, |r| {
-                ctx.input(|i| i.pointer.hover_pos().map_or(false, |p| r.contains(p)))
-            });
 
         let mut wheel_dir = 0.0_f32;
-        if self.clip_drag.is_none() {
+        if !popup_open && self.clip_drag.is_none() {
             ctx.input_mut(|i| {
                 let ctrl = i.modifiers.ctrl || i.modifiers.command;
-                let shift = i.modifiers.shift;
                 let z = i.zoom_delta();
                 if (z - 1.0).abs() > 1e-3 {
                     wheel_dir = if z > 1.0 { 1.0 } else { -1.0 };
-                } else if (ctrl || (pointer_over_timeline && !shift))
-                    && i.raw_scroll_delta.y.abs() > 0.5
-                {
+                    i.raw_scroll_delta.y = 0.0;
+                    i.smooth_scroll_delta.y = 0.0;
+                } else if ctrl && i.raw_scroll_delta.y.abs() > 0.5 {
                     wheel_dir = if i.raw_scroll_delta.y > 0.0 { 1.0 } else { -1.0 };
                     i.raw_scroll_delta.y = 0.0;
                     i.smooth_scroll_delta.y = 0.0;

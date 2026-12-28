@@ -12,6 +12,7 @@ const COLOR_NAMES: [&str; 6] = ["Coral", "Sky Blue", "Amber", "Mint", "Purple", 
 pub(super) enum ClipContextAction {
     SplitAt(usize),
     Repeat { clip_id: usize },
+    MoveToTrack { clip_id: usize, dst_track_id: usize },
     DuplicateTrack,
     AutoLevel,
     ResetFades { clip_id: usize },
@@ -53,6 +54,7 @@ pub(super) enum RulerContextAction {
 pub(super) fn attach_clip_context_menu(
     body_resp: &egui::Response,
     track: &Track,
+    all_tracks: &[Track],
     clip: &Clip,
     clicked_frame: Option<usize>,
     allow_edit: bool,
@@ -91,6 +93,25 @@ pub(super) fn attach_clip_context_menu(
         if ui.button("Repeat Clip").clicked() {
             *out = Some(ClipContextAction::Repeat { clip_id: clip.id });
             ui.close_menu();
+        }
+        if all_tracks.len() > 1 {
+            ui.menu_button("Move to Track", |ui| {
+                for other in all_tracks {
+                    if other.id == track.id {
+                        continue;
+                    }
+                    if ui
+                        .button(RichText::new(&other.name).color(other.color.accent))
+                        .clicked()
+                    {
+                        *out = Some(ClipContextAction::MoveToTrack {
+                            clip_id: clip.id,
+                            dst_track_id: other.id,
+                        });
+                        ui.close_menu();
+                    }
+                }
+            });
         }
         if ui.button("Duplicate to New Track").clicked() {
             *out = Some(ClipContextAction::DuplicateTrack);
@@ -433,6 +454,20 @@ impl StrumBoxApp {
                 self.stop_all();
                 self.project.selected_clip = Some((track_id, clip_id));
                 if let Some(msg) = self.project.repeat_track_clip(track_idx) {
+                    self.mix_dirty = true;
+                    self.sync_mix_to_audio();
+                    self.status_notice = Some(msg);
+                }
+            }
+            ClipContextAction::MoveToTrack {
+                clip_id,
+                dst_track_id,
+            } => {
+                self.stop_all();
+                if let Some(msg) = self
+                    .project
+                    .move_clip_to_track(track_id, clip_id, dst_track_id)
+                {
                     self.mix_dirty = true;
                     self.sync_mix_to_audio();
                     self.status_notice = Some(msg);

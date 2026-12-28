@@ -13,7 +13,7 @@ pub use clip::{Clip, MIN_CLIP_FRAMES};
 #[cfg(test)]
 use clip::SAMPLES_PER_PEAK_BIN;
 pub use edits::{SectionMarker, SECTION_PRESETS};
-pub use track::{palette_color, Track, TRACK_PALETTE};
+pub use track::{palette_color, resolve_non_overlapping_start, Track, TRACK_PALETTE};
 pub use undo::UndoAction;
 
 /// Top-level StrumBox multi-track song state.
@@ -171,12 +171,11 @@ impl Project {
         &mut self.tracks[self.active_track]
     }
 
-    /// Replace all clips on `track_idx` with a single fresh clip ready to record at `start_frame`.
+    /// Append a fresh empty clip onto `track_idx` at `start_frame` without deleting existing clips.
     /// Returns the new clip's ID.
     pub fn prepare_track_for_recording(&mut self, track_idx: usize, start_frame: usize) -> usize {
         let clip_id = self.alloc_clip_id();
         if let Some(t) = self.tracks.get_mut(track_idx) {
-            t.clips.clear();
             t.clips.push(Clip::new_empty(clip_id, start_frame));
             self.selected_clip = Some((t.id, clip_id));
         }
@@ -538,5 +537,89 @@ mod tests {
         // Undo cleanly brings back all 3 split pieces
         assert!(p.undo().is_some());
         assert_eq!(p.tracks[0].clips.len(), 3);
+    }
+
+    #[test]
+    fn move_clip_to_another_track_and_undo_atomically() {
+        let mut p = Project::new();
+        let c1 = p.alloc_clip_id();
+        let c2 = p.alloc_clip_id();
+        p.tracks[0]
+            .clips
+            .push(Clip::from_stereo_audio(c1, 0, vec![0.4; 24_000], None));
+        p.tracks[1]
+            .clips
+            .push(Clip::from_stereo_audio(c2, 24_000, vec![0.6; 24_000], None));
+
+        let t0_id = p.tracks[0].id;
+        let t1_id = p.tracks[1].id;
+        assert!(p.move_clip_to_track(t1_id, c2, t0_id).is_some());
+        assert_eq!(p.tracks[0].clips.len(), 2);
+        assert!(p.tracks[1].clips.is_empty());
+        assert_eq!(p.selected_clip, Some((t0_id, c2)));
+
+        assert!(p.undo().is_some());
+        assert_eq!(p.tracks[0].clips.len(), 1);
+        assert_eq!(p.tracks[1].clips.len(), 1);
+        assert_eq!(p.tracks[1].clips[0].id, c2);
+    }
+
+    #[test]
+    fn recording_on_track_with_existing_clip_adds_new_clip_without_deleting_old() {
+        let mut p = Project::new();
+        let c1 = p.alloc_clip_id();
+        p.tracks[0]
+            .clips
+            .push(Clip::from_stereo_audio(c1, 0, vec![0.4; 24_000], None));
+
+        p.push_track_clips_undo(0, "recording");
+        let c2 = p.prepare_track_for_recording(0, 24_000);
+        p.append_recording_samples(&vec![0.7; 12_000]);
+
+        assert_eq!(p.tracks[0].clips.len(), 2);
+        assert_eq!(p.tracks[0].clips[0].id, c1);
+        assert_eq!(p.tracks[0].clips[1].id, c2);
+        assert_eq!(p.tracks[0].clips[1].start_frame, 24_000);
+        assert_eq!(p.tracks[0].clips[1].visible_len(), 12_000);
+
+        // Undo removes only the newly recorded clip and keeps Clip 1 intact
+        assert!(p.undo().is_some());
+        assert_eq!(p.tracks[0].clips.len(), 1);
+        assert_eq!(p.tracks[0].clips[0].id, c1);
+    }
+
+    #[test]
+    fn resolve_non_overlapping_prevents_clip_overlays() {
+        // Clip 1 at [0..48_000]: dragging a 24_000-frame clip to 30_000 stops flush at 48_000
+        assert_eq!(
+            resolve_non_overlapping_start(30_000, 24_000, &[(0, 48_000)]),
+            48_000
+        );
+        // Already past Clip 1 -> stays exact
+        assert_eq!(
+            resolve_non_overlapping_start(60_000, 24_000, &[(0, 48_000)]),
+            60_000
+        );
+        // Clip 1 at [20_000..60_000]: 10_000-frame clip dragged near left side snaps flush to 10_000
+        assert_eq!(
+            resolve_non_overlapping_start(22_000, 10_000, &[(20_000, 60_000)]),
+            10_000
+        );
+        // Moving a clip onto a track with an overlapping clip at 0..24_000 places it at 24_000
+        let mut p = Project::new();
+        let c1 = p.alloc_clip_id();
+        let c2 = p.alloc_clip_id();
+        p.tracks[0]
+            .clips
+            .push(Clip::from_stereo_audio(c1, 0, vec![0.4; 24_000], None));
+        p.tracks[1]
+            .clips
+            .push(Clip::from_stereo_audio(c2, 0, vec![0.6; 24_000], None));
+        let t0 = p.tracks[0].id;
+        let t1 = p.tracks[1].id;
+        assert!(p.move_clip_to_track(t1, c2, t0).is_some());
+        assert_eq!(p.tracks[0].clips.len(), 2);
+        assert_eq!(p.tracks[0].clips[0].end_frame(), 24_000);
+        assert_eq!(p.tracks[0].clips[1].start_frame, 24_000);
     }
 }

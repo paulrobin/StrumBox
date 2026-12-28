@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::clip::{Clip, MIN_CLIP_FRAMES};
-use super::track::{palette_color, TRACK_PALETTE};
+use super::track::{palette_color, resolve_non_overlapping_start, TRACK_PALETTE};
 use super::undo::UndoAction;
 use super::Project;
 
@@ -318,5 +318,71 @@ impl Project {
         });
         self.dirty = true;
         Some(format!("Moved \"{name}\" {dir}"))
+    }
+
+    /// Move a single clip from `src_track_id` onto `dst_track_id` (Undoable).
+    pub fn move_clip_to_track(
+        &mut self,
+        src_track_id: usize,
+        clip_id: usize,
+        dst_track_id: usize,
+    ) -> Option<String> {
+        if src_track_id == dst_track_id {
+            return None;
+        }
+        let src_idx = self.tracks.iter().position(|t| t.id == src_track_id)?;
+        let src_prev = self.tracks[src_idx].clips.clone();
+        let start_frame = self.tracks[src_idx].clip_by_id(clip_id)?.start_frame;
+        self.finish_move_clip_to_track(src_track_id, clip_id, src_prev, dst_track_id, start_frame)
+    }
+
+    /// Commit moving `clip_id` from `src_track_id` to `dst_track_id` at `new_start_frame`,
+    /// recording `src_orig_clips` on the undo stack so one `Ctrl+Z` restores both tracks atomically.
+    pub fn finish_move_clip_to_track(
+        &mut self,
+        src_track_id: usize,
+        clip_id: usize,
+        src_orig_clips: Vec<Clip>,
+        dst_track_id: usize,
+        new_start_frame: usize,
+    ) -> Option<String> {
+        if src_track_id == dst_track_id {
+            return None;
+        }
+        let src_idx = self.tracks.iter().position(|t| t.id == src_track_id)?;
+        let dst_idx = self.tracks.iter().position(|t| t.id == dst_track_id)?;
+        let clip_pos = self.tracks[src_idx]
+            .clips
+            .iter()
+            .position(|c| c.id == clip_id)?;
+
+        let dst_prev_clips = self.tracks[dst_idx].clips.clone();
+        let dst_name = self.tracks[dst_idx].name.clone();
+        let dst_ranges: Vec<(usize, usize)> = self.tracks[dst_idx]
+            .clips
+            .iter()
+            .filter(|c| !c.is_empty())
+            .map(|c| (c.start_frame, c.end_frame()))
+            .collect();
+
+        let mut moved = self.tracks[src_idx].clips.remove(clip_pos);
+        let clip_len = moved.visible_len();
+        moved.start_frame = resolve_non_overlapping_start(new_start_frame, clip_len, &dst_ranges);
+        moved.clamp_bounds();
+
+        self.tracks[dst_idx].clips.push(moved);
+        self.tracks[dst_idx].clips.sort_by_key(|c| c.start_frame);
+        self.selected_clip = Some((dst_track_id, clip_id));
+        self.dirty = true;
+
+        self.push_undo(UndoAction::MoveClipBetweenTracks {
+            src_track_id,
+            src_prev_clips: src_orig_clips,
+            dst_track_id,
+            dst_prev_clips,
+            description: format!("move clip to \"{dst_name}\""),
+        });
+
+        Some(format!("Moved clip to \"{dst_name}\" (Ctrl+Z to undo)"))
     }
 }
