@@ -79,6 +79,7 @@ impl StrumBoxApp {
                 self.show_drums_drawer = !self.show_drums_drawer;
                 if self.show_drums_drawer {
                     self.fx_drawer_track_id = None;
+                    self.show_mixer_drawer = false;
                 }
             }
 
@@ -133,6 +134,58 @@ impl StrumBoxApp {
             {
                 let tid = self.project.active_track().id;
                 self.toggle_fx_drawer_for_track(tid);
+            }
+
+            let mixer_open = self.show_mixer_drawer;
+            let polish = self.project.master.polish;
+            let polish_on = polish != crate::audio::master::MasterPolishMode::Off;
+            let mixer_label = if mixer_open {
+                "Mixer ▼".to_string()
+            } else if polish_on {
+                format!("Mixer ({})", polish.label())
+            } else {
+                "Mixer".to_string()
+            };
+            let mixer_btn = egui::Button::new(
+                RichText::new(mixer_label)
+                    .size(13.0)
+                    .strong()
+                    .color(if mixer_open || polish_on {
+                        Color32::WHITE
+                    } else {
+                        theme::adaptive(
+                            Color32::from_rgb(0xB4, 0x53, 0x09),
+                            Color32::from_rgb(0xFD, 0xE6, 0x8A),
+                        )
+                    }),
+            )
+            .fill(if mixer_open || polish_on {
+                theme::AMBER
+            } else {
+                theme::adaptive(
+                    Color32::from_rgb(0xFE, 0xF3, 0xC7),
+                    Color32::from_rgb(0x45, 0x1A, 0x03),
+                )
+            })
+            .stroke(Stroke::new(
+                1.0_f32,
+                theme::adaptive(
+                    Color32::from_rgb(0xFC, 0xD3, 0x4D),
+                    Color32::from_rgb(0xB4, 0x53, 0x09),
+                ),
+            ))
+            .corner_radius(CornerRadius::same(12))
+            .min_size(egui::vec2(106.0, 34.0));
+            if ui
+                .add(mixer_btn)
+                .on_hover_text("Open the Mixing Desk (vertical faders, live VU meters, & Master Polish)")
+                .clicked()
+            {
+                self.show_mixer_drawer = !self.show_mixer_drawer;
+                if self.show_mixer_drawer {
+                    self.show_drums_drawer = false;
+                    self.fx_drawer_track_id = None;
+                }
             }
 
             let backing_btn = egui::Button::new(

@@ -4,6 +4,7 @@ mod context_menus;
 mod drag;
 pub mod drums;
 pub mod meter;
+mod mixer_desk;
 mod modals;
 pub mod pedalboard;
 mod ruler;
@@ -36,6 +37,7 @@ use crate::updater::{self, UpdateInfo};
 use drag::ClipDragState;
 use drums::DrumDrawerState;
 use meter::LevelMeterState;
+use mixer_desk::MixerDeskState;
 use tuner::TunerUiState;
 use workers::{PendingAction, WorkerJob};
 
@@ -78,10 +80,15 @@ pub struct StrumBoxApp {
     drum_drawer: DrumDrawerState,
     /// Collapsible bottom Guitar Pedalboard drawer (`Some(track_id)` when open).
     fx_drawer_track_id: Option<usize>,
+    /// Collapsible bottom Mixing Desk drawer state (per-track faders, VU meters, Master Polish).
+    show_mixer_drawer: bool,
+    mixer_desk: MixerDeskState,
     /// Floating Guitar Tuner popup state.
     tuner: TunerUiState,
     /// Horizontal timeline zoom multiplier (`0.25` = zoomed out 4x, `1.0` = fit, up to `8.0`).
     timeline_zoom: f32,
+    /// Synced horizontal scroll offset between the pinned bar ruler and the scrollable track lanes.
+    timeline_scroll_x: f32,
     /// Cached screen Y of Track 0's lane top edge (for dragging clips vertically between tracks).
     first_lane_top_y: Option<f32>,
     /// True when Dark Mode studio theme is active.
@@ -121,6 +128,7 @@ impl StrumBoxApp {
         }
 
         let mut audio = AudioEngine::new(project.click_enabled, project.bpm, project.drums.clone());
+        audio.set_master(project.master);
         audio.load_mix(project.build_mix_snapshot());
         let (ls, le) = project.loop_frame_range();
         audio.set_loop(project.loop_enabled, ls, le);
@@ -149,8 +157,11 @@ impl StrumBoxApp {
             show_drums_drawer: false,
             drum_drawer,
             fx_drawer_track_id: None,
+            show_mixer_drawer: false,
+            mixer_desk: MixerDeskState::new(),
             tuner: TunerUiState::new(),
             timeline_zoom: 1.0,
+            timeline_scroll_x: 0.0,
             first_lane_top_y: None,
             dark_mode: true,
             update_check_rx: Some(updater::spawn_update_check()),
@@ -219,6 +230,10 @@ impl StrumBoxApp {
         self.audio.set_drums(self.project.drums.clone());
     }
 
+    pub(super) fn sync_master_to_audio(&mut self) {
+        self.audio.set_master(self.project.master);
+    }
+
     pub(super) fn sync_live_fx_to_audio(&mut self) {
         let fx = self
             .fx_drawer_track_id
@@ -233,6 +248,7 @@ impl StrumBoxApp {
             self.fx_drawer_track_id = None;
         } else {
             self.show_drums_drawer = false;
+            self.show_mixer_drawer = false;
             self.fx_drawer_track_id = Some(track_id);
             self.sync_live_fx_to_audio();
         }
@@ -300,9 +316,13 @@ impl eframe::App for StrumBoxApp {
         self.update_clip_drag(ctx);
         self.update_window_title(ctx);
 
-        // 2. Poll live guitar meter, tuner pitch stream, calibration, & recorded audio samples
+        // 2. Poll live guitar meter, mixer VU meters, tuner pitch stream, calibration, & recorded audio samples
         let (peak, clipped) = self.audio.poll_input_meter();
         self.meter.update(peak, clipped);
+        if self.show_mixer_drawer {
+            let (t_peaks, d_peak, ml, mr) = self.audio.poll_mixer_meters();
+            self.mixer_desk.update_meters(&t_peaks, d_peak, ml, mr);
+        }
 
         self.audio.set_tuner_enabled(self.tuner.open);
         if self.tuner.open {
@@ -585,6 +605,60 @@ impl eframe::App for StrumBoxApp {
                 }
             } else {
                 self.fx_drawer_track_id = None;
+            }
+        }
+
+        // 6c. Collapsible Bottom Mixing Desk Drawer (per-track faders, VU meters, Master Polish)
+        if self.show_mixer_drawer {
+            let out_muted = self.audio.is_output_muted();
+            let mut m_action = mixer_desk::MixerDeskAction::default();
+
+            egui::TopBottomPanel::bottom("mixer_desk_drawer")
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::canvas_bg())
+                        .inner_margin(egui::Margin {
+                            left: 18,
+                            right: 18,
+                            top: 4,
+                            bottom: 12,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    m_action = mixer_desk::show_mixer_desk_drawer(
+                        ui,
+                        &mut self.project,
+                        &self.mixer_desk,
+                        out_muted,
+                    );
+                });
+
+            if !m_action.mix_updates.is_empty() {
+                self.project.dirty = true;
+                for (id, vol, pan, muted, solo) in m_action.mix_updates {
+                    self.audio.update_track_mix(id, vol, pan, muted, solo);
+                }
+            }
+            if m_action.drums_changed {
+                self.project.dirty = true;
+                self.sync_drums_to_audio();
+            }
+            if m_action.master_changed {
+                self.project.dirty = true;
+                self.sync_master_to_audio();
+            }
+            if m_action.toggle_output_mute {
+                let next = !self.audio.is_output_muted();
+                self.audio.set_output_muted(next);
+            }
+            if let Some(tid) = m_action.open_fx_track_id {
+                self.show_mixer_drawer = false;
+                self.fx_drawer_track_id = Some(tid);
+                self.sync_live_fx_to_audio();
+            }
+            if m_action.close_requested {
+                self.show_mixer_drawer = false;
             }
         }
 

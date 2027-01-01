@@ -78,120 +78,182 @@ impl StrumBoxApp {
                     available_timeline_viewport
                 };
                 let available_h = (ui.available_height() - 54.0).max(160.0);
+                let tracks_scroll_h = (available_h - 52.0).max(108.0);
+                let active_idx = self.project.active_track;
+                let track_count = self.project.tracks.len();
+                let active_drag_info = self
+                    .clip_drag
+                    .as_ref()
+                    .map(|d| (d.track_id, d.clip_id, d.kind));
+                let selected_clip = self.project.selected_clip;
+                let current_bar = self.project.frame_to_bar(playhead_frames);
 
-                // Outer vertical ScrollArea keeps pinned Track Headers (left) and horizontally
-                // scrollable Markers + Ruler + Waveforms (right) perfectly aligned row-by-row!
+                let max_h_scroll = (zoomed_timeline_width - available_timeline_viewport).max(0.0);
+                self.timeline_scroll_x = self.timeline_scroll_x.clamp(0.0, max_h_scroll);
+
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+
+                // 1. PINNED STICKY HEADER (locked in place while scrolling tracks vertically):
+                //    Left: SECTIONS (22 px) + TRACKS (30 px) | Right: Section Markers (22 px) + Bar Ruler (30 px)
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+
+                    // Left pinned header (290 px x 52 px)
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                        ui.spacing_mut().interact_size.y = 16.0;
+                        ui.set_width(TRACK_HEADER_WIDTH);
+
+                        // Top-left SECTIONS cell (22 px exact match with section markers strip)
+                        let sec_hdr = egui::Frame::new()
+                            .fill(theme::subtle_bg())
+                            .corner_radius(CornerRadius {
+                                nw: 15,
+                                ne: 0,
+                                sw: 0,
+                                se: 0,
+                            })
+                            .inner_margin(egui::Margin::symmetric(10, 3))
+                            .show(ui, |ui| {
+                                ui.set_width(TRACK_HEADER_WIDTH - 20.0);
+                                ui.set_height(16.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("SECTIONS")
+                                            .size(10.5)
+                                            .strong()
+                                            .color(theme::text_muted()),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if paint_action_pill(
+                                                ui,
+                                                egui::vec2(48.0, 16.0),
+                                                "+ Mark",
+                                                &egui::FontId::proportional(10.0),
+                                                Color32::WHITE,
+                                                theme::SKY_BLUE,
+                                                !busy,
+                                                "Add an Intro / Verse / Chorus section marker at the current bar",
+                                            ) {
+                                                marker_action = Some(
+                                                    MarkerAction::AddAtBar(current_bar),
+                                                );
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        let sec_rect = sec_hdr.response.rect;
+                        ui.painter().line_segment(
+                            [sec_rect.right_top(), sec_rect.right_bottom()],
+                            Stroke::new(1.0_f32, theme::border_color()),
+                        );
+                        ui.painter().line_segment(
+                            [sec_rect.left_bottom(), sec_rect.right_bottom()],
+                            Stroke::new(1.0_f32, theme::light_border()),
+                        );
+
+                        ui.spacing_mut().interact_size.y = 20.0;
+
+                        // TRACKS cell (30 px exact match with bar ruler)
+                        let tracks_hdr = egui::Frame::new()
+                            .fill(theme::subtle_bg())
+                            .corner_radius(CornerRadius::ZERO)
+                            .inner_margin(egui::Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.set_width(TRACK_HEADER_WIDTH - 20.0);
+                                ui.set_height(20.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("TRACKS")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(theme::text_secondary()),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new("Vol • Pan • M/S")
+                                                    .size(11.0)
+                                                    .color(theme::text_muted()),
+                                            );
+                                        },
+                                    );
+                                });
+                            });
+                        let hdr_rect = tracks_hdr.response.rect;
+                        ui.painter().line_segment(
+                            [hdr_rect.right_top(), hdr_rect.right_bottom()],
+                            Stroke::new(1.0_f32, theme::border_color()),
+                        );
+                        ui.painter().line_segment(
+                            [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
+                            Stroke::new(1.0_f32, theme::border_color()),
+                        );
+                    });
+
+                    // Right pinned header (horizontally synced with the track lanes below)
+                    let header_scroll_out = egui::ScrollArea::horizontal()
+                        .id_salt("timeline_header_h_scroll")
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        )
+                        .horizontal_scroll_offset(self.timeline_scroll_x)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+
+                                if let Some(ma) = waveform::show_section_markers_bar(
+                                    ui,
+                                    zoomed_timeline_width,
+                                    scale,
+                                    &self.project.sections,
+                                    !busy && self.clip_drag.is_none(),
+                                ) {
+                                    marker_action = Some(ma);
+                                }
+
+                                let ruler_out = waveform::show_timeline_ruler(
+                                    ui,
+                                    zoomed_timeline_width,
+                                    scale,
+                                    playhead_frames,
+                                    scale.visible_frames,
+                                    !busy && self.clip_drag.is_none(),
+                                    snap_guide,
+                                    loop_range,
+                                );
+                                if let Some(frame) = ruler_out.seek_frame {
+                                    seek_to_frame = Some(frame);
+                                }
+                                if let Some(rc) = ruler_out.context_action {
+                                    ruler_context = Some(rc);
+                                }
+                            });
+                        });
+                    if (header_scroll_out.state.offset.x - self.timeline_scroll_x).abs() > 0.1 {
+                        self.timeline_scroll_x = header_scroll_out.state.offset.x;
+                    }
+                });
+
+                // 2. VERTICALLY SCROLLABLE TRACKS BODY (Track Cards on left + Waveform Lanes on right)
                 egui::ScrollArea::vertical()
-                    .max_height(available_h)
+                    .id_salt("timeline_tracks_v_scroll")
+                    .max_height(tracks_scroll_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        let active_idx = self.project.active_track;
-                        let track_count = self.project.tracks.len();
-                        let active_drag_info = self
-                            .clip_drag
-                            .as_ref()
-                            .map(|d| (d.track_id, d.clip_id, d.kind));
-                        let selected_clip = self.project.selected_clip;
-                        let current_bar = self.project.frame_to_bar(playhead_frames);
-
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
-                            // LEFT PINNED COLUMN: SECTIONS (22 px) + TRACKS (30 px) + TRACK CARDS
+                            // LEFT PINNED COLUMN: TRACK CARDS (104 px each)
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                                ui.spacing_mut().interact_size.y = 16.0;
-                                ui.set_width(TRACK_HEADER_WIDTH);
-
-                                // Top-left SECTIONS cell (22 px exact match with section markers strip)
-                                let sec_hdr = egui::Frame::new()
-                                    .fill(theme::subtle_bg())
-                                    .corner_radius(CornerRadius {
-                                        nw: 15,
-                                        ne: 0,
-                                        sw: 0,
-                                        se: 0,
-                                    })
-                                    .inner_margin(egui::Margin::symmetric(10, 3))
-                                    .show(ui, |ui| {
-                                        ui.set_width(TRACK_HEADER_WIDTH - 20.0);
-                                        ui.set_height(16.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("SECTIONS")
-                                                    .size(10.5)
-                                                    .strong()
-                                                    .color(theme::text_muted()),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if paint_action_pill(
-                                                        ui,
-                                                        egui::vec2(48.0, 16.0),
-                                                        "+ Mark",
-                                                        &egui::FontId::proportional(10.0),
-                                                        Color32::WHITE,
-                                                        theme::SKY_BLUE,
-                                                        !busy,
-                                                        "Add an Intro / Verse / Chorus section marker at the current bar",
-                                                    ) {
-                                                        marker_action = Some(
-                                                            MarkerAction::AddAtBar(current_bar),
-                                                        );
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    });
-                                let sec_rect = sec_hdr.response.rect;
-                                ui.painter().line_segment(
-                                    [sec_rect.right_top(), sec_rect.right_bottom()],
-                                    Stroke::new(1.0_f32, theme::border_color()),
-                                );
-                                ui.painter().line_segment(
-                                    [sec_rect.left_bottom(), sec_rect.right_bottom()],
-                                    Stroke::new(1.0_f32, theme::light_border()),
-                                );
-
                                 ui.spacing_mut().interact_size.y = 20.0;
-
-                                // TRACKS cell (30 px exact match with bar ruler)
-                                let tracks_hdr = egui::Frame::new()
-                                    .fill(theme::subtle_bg())
-                                    .corner_radius(CornerRadius::ZERO)
-                                    .inner_margin(egui::Margin::symmetric(10, 5))
-                                    .show(ui, |ui| {
-                                        ui.set_width(TRACK_HEADER_WIDTH - 20.0);
-                                        ui.set_height(20.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("TRACKS")
-                                                    .size(12.0)
-                                                    .strong()
-                                                    .color(theme::text_secondary()),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.label(
-                                                        RichText::new("Vol • Pan • M/S")
-                                                            .size(11.0)
-                                                            .color(theme::text_muted()),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                    });
-                                let hdr_rect = tracks_hdr.response.rect;
-                                ui.painter().line_segment(
-                                    [hdr_rect.right_top(), hdr_rect.right_bottom()],
-                                    Stroke::new(1.0_f32, theme::border_color()),
-                                );
-                                ui.painter().line_segment(
-                                    [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
-                                    Stroke::new(1.0_f32, theme::border_color()),
-                                );
+                                ui.set_width(TRACK_HEADER_WIDTH);
 
                                 // Stacked Track Header Cards (104 px exact match with each lane)
                                 for idx in 0..track_count {
@@ -256,40 +318,14 @@ impl StrumBoxApp {
                                 }
                             });
 
-                            // RIGHT SCROLLABLE COLUMN: SECTIONS + RULER + LANES
-                            egui::ScrollArea::horizontal()
+                            // RIGHT SCROLLABLE COLUMN: TRACK LANES (synced horizontally with pinned ruler)
+                            let lanes_scroll_out = egui::ScrollArea::horizontal()
                                 .id_salt("timeline_h_scroll")
+                                .horizontal_scroll_offset(self.timeline_scroll_x)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-
-                                        if let Some(ma) = waveform::show_section_markers_bar(
-                                            ui,
-                                            zoomed_timeline_width,
-                                            scale,
-                                            &self.project.sections,
-                                            !busy && self.clip_drag.is_none(),
-                                        ) {
-                                            marker_action = Some(ma);
-                                        }
-
-                                        let ruler_out = waveform::show_timeline_ruler(
-                                            ui,
-                                            zoomed_timeline_width,
-                                            scale,
-                                            playhead_frames,
-                                            scale.visible_frames,
-                                            !busy && self.clip_drag.is_none(),
-                                            snap_guide,
-                                            loop_range,
-                                        );
-                                        if let Some(frame) = ruler_out.seek_frame {
-                                            seek_to_frame = Some(frame);
-                                        }
-                                        if let Some(rc) = ruler_out.context_action {
-                                            ruler_context = Some(rc);
-                                        }
 
                                         for idx in 0..track_count {
                                             let is_active = idx == active_idx;
@@ -360,6 +396,11 @@ impl StrumBoxApp {
                                         }
                                     });
                                 });
+                            if (lanes_scroll_out.state.offset.x - self.timeline_scroll_x).abs()
+                                > 0.1
+                            {
+                                self.timeline_scroll_x = lanes_scroll_out.state.offset.x;
+                            }
                         });
                     });
             });

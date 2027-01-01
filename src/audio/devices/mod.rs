@@ -11,6 +11,7 @@ use rtrb::Consumer;
 
 use super::drums::{DrumKitSamples, DrumPattern, DrumVoice};
 use super::fx::{TrackFxConfig, TrackFxProcessor};
+use super::master::MasterBusConfig;
 use super::mixer::MixTrack;
 use super::resampler::InputChannelMode;
 
@@ -29,6 +30,9 @@ pub enum ReclaimGarbage {
 
 /// Sentinel value in `OutputShared::drum_step` indicating no active sequencer step.
 pub const DRUM_STEP_NONE: u8 = 255;
+
+/// Maximum per-track VU meters published lock-free from the audio output callback.
+pub const MAX_METER_TRACKS: usize = 32;
 
 /// Metadata about an available Windows WASAPI audio device.
 #[derive(Debug, Clone)]
@@ -82,6 +86,7 @@ pub enum OutputCommand {
         enabled: bool,
         fx: TrackFxConfig,
     },
+    SetMaster(MasterBusConfig),
     AttachLiveInput(Consumer<f32>),
     SetMetronome {
         enabled: bool,
@@ -178,6 +183,33 @@ pub struct OutputShared {
     pub drum_step: AtomicU8,
     /// Master speaker playback mute toggle.
     pub output_muted: AtomicBool,
+    /// Lock-free per-track VU meter peaks published once per audio callback block.
+    pub track_meter_ids: [AtomicU32; MAX_METER_TRACKS],
+    pub track_meter_peaks: [AtomicU32; MAX_METER_TRACKS],
+    /// Live Drum Machine VU peak.
+    pub drum_peak_bits: AtomicU32,
+    /// Master Bus Stereo L/R VU peaks.
+    pub master_peak_l_bits: AtomicU32,
+    pub master_peak_r_bits: AtomicU32,
+}
+
+#[inline]
+fn atomic_max_f32(slot: &AtomicU32, val: f32) {
+    let mut prev_bits = slot.load(Ordering::Relaxed);
+    loop {
+        if val <= f32::from_bits(prev_bits) {
+            break;
+        }
+        match slot.compare_exchange_weak(
+            prev_bits,
+            val.to_bits(),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => prev_bits = actual,
+        }
+    }
 }
 
 impl OutputShared {
@@ -188,11 +220,65 @@ impl OutputShared {
             countin_beat: AtomicU8::new(0),
             drum_step: AtomicU8::new(DRUM_STEP_NONE),
             output_muted: AtomicBool::new(false),
+            track_meter_ids: std::array::from_fn(|_| AtomicU32::new(0)),
+            track_meter_peaks: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+            drum_peak_bits: AtomicU32::new(0.0f32.to_bits()),
+            master_peak_l_bits: AtomicU32::new(0.0f32.to_bits()),
+            master_peak_r_bits: AtomicU32::new(0.0f32.to_bits()),
         }
     }
 
     pub fn transport_mode(&self) -> TransportMode {
         TransportMode::from_u8(self.mode.load(Ordering::Relaxed))
+    }
+
+    /// Publish per-block peak meters from the WASAPI output callback (zero allocations, lock-free).
+    pub fn publish_block_meters(
+        &self,
+        track_peaks: &[(usize, f32)],
+        drum_peak: f32,
+        master_l: f32,
+        master_r: f32,
+    ) {
+        let count = track_peaks.len().min(MAX_METER_TRACKS);
+        for i in 0..count {
+            let (tid, peak) = track_peaks[i];
+            self.track_meter_ids[i].store(tid as u32, Ordering::Relaxed);
+            atomic_max_f32(&self.track_meter_peaks[i], peak);
+        }
+        for i in count..MAX_METER_TRACKS {
+            self.track_meter_ids[i].store(0, Ordering::Relaxed);
+        }
+        atomic_max_f32(&self.drum_peak_bits, drum_peak);
+        atomic_max_f32(&self.master_peak_l_bits, master_l);
+        atomic_max_f32(&self.master_peak_r_bits, master_r);
+    }
+
+    /// Take and reset all VU meter peaks on the UI thread (~60 fps).
+    pub fn take_mixer_meters(&self) -> (Vec<(usize, f32)>, f32, f32, f32) {
+        let mut tracks = Vec::with_capacity(8);
+        for i in 0..MAX_METER_TRACKS {
+            let tid = self.track_meter_ids[i].load(Ordering::Relaxed) as usize;
+            let peak = f32::from_bits(
+                self.track_meter_peaks[i].swap(0.0f32.to_bits(), Ordering::Relaxed),
+            );
+            if tid != 0 {
+                tracks.push((tid, peak));
+            }
+        }
+        let drum = f32::from_bits(
+            self.drum_peak_bits
+                .swap(0.0f32.to_bits(), Ordering::Relaxed),
+        );
+        let ml = f32::from_bits(
+            self.master_peak_l_bits
+                .swap(0.0f32.to_bits(), Ordering::Relaxed),
+        );
+        let mr = f32::from_bits(
+            self.master_peak_r_bits
+                .swap(0.0f32.to_bits(), Ordering::Relaxed),
+        );
+        (tracks, drum, ml, mr)
     }
 }
 

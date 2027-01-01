@@ -3,6 +3,7 @@ pub mod devices;
 pub mod drums;
 pub mod fx;
 pub mod import;
+pub mod master;
 pub mod metronome;
 pub mod mixer;
 pub mod resampler;
@@ -20,6 +21,7 @@ use devices::{
 };
 use drums::{DrumKitSamples, DrumPattern, DrumVoice};
 use fx::{TrackFxConfig, TrackFxProcessor};
+use master::MasterBusConfig;
 use mixer::MixTrack;
 use resampler::{InputChannelMode, INTERNAL_SAMPLE_RATE};
 
@@ -45,6 +47,7 @@ pub struct AudioEngine {
     drum_kit_samples: Arc<DrumKitSamples>,
     live_monitor_enabled: bool,
     live_fx: TrackFxConfig,
+    master_config: MasterBusConfig,
     /// Track IDs that already have a pre-allocated `TrackFxProcessor` on the output thread.
     fx_allocated_tracks: HashSet<usize>,
     /// Live monitor consumer staged when input starts before output.
@@ -85,6 +88,7 @@ impl AudioEngine {
             drum_kit_samples: kit_samples,
             live_monitor_enabled: false,
             live_fx: TrackFxConfig::default(),
+            master_config: MasterBusConfig::default(),
             fx_allocated_tracks: HashSet::new(),
             pending_live_rx: None,
             input_shared: Arc::new(InputShared::new(InputChannelMode::Input1)),
@@ -400,6 +404,17 @@ impl AudioEngine {
         }
     }
 
+    /// Update the Master Bus (Polish/Glue mode, Master Volume, Mono Check) on the output thread.
+    pub fn set_master(&mut self, cfg: MasterBusConfig) {
+        self.master_config = cfg;
+        self.send_output_cmd(OutputCommand::SetMaster(cfg));
+    }
+
+    /// Poll per-track, drum machine, and stereo Master L/R VU meter peaks lock-free (~60 fps).
+    pub fn poll_mixer_meters(&self) -> (Vec<(usize, f32)>, f32, f32, f32) {
+        self.output_shared.take_mixer_meters()
+    }
+
     /// Live-update a single track's volume, stereo pan, mute, or solo without reloading sample buffers.
     pub fn update_track_mix(
         &mut self,
@@ -605,6 +620,7 @@ impl AudioEngine {
             live_rx,
             self.live_monitor_enabled,
             self.live_fx,
+            self.master_config,
         ) {
             Ok((stream, rate, _ch)) => {
                 self._output_stream = Some(stream);

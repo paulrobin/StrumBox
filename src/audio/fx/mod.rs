@@ -3,6 +3,7 @@ mod time;
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) use drive::Biquad;
 use drive::{CabSimStage, DriveStage, EqStage, NoiseGate};
 use time::{StereoChorus, StereoDelay, StereoReverb};
 

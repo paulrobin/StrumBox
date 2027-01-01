@@ -6,6 +6,7 @@ mod undo;
 use std::path::PathBuf;
 
 use crate::audio::drums::DrumPattern;
+use crate::audio::master::MasterBusConfig;
 use crate::audio::metronome::Metronome;
 use crate::audio::mixer::MixTrack;
 
@@ -24,6 +25,8 @@ pub struct Project {
     pub count_in_enabled: bool,
     /// Built-in 6-piece drum machine pattern synced live to `bpm`.
     pub drums: DrumPattern,
+    /// Master output bus settings (Master Volume, 1-Click Polish/Glue, Mono check).
+    pub master: MasterBusConfig,
     /// A-B practice/jam loop section (1-indexed bars: `loop_start_bar .. loop_end_bar`).
     pub loop_enabled: bool,
     pub loop_start_bar: usize,
@@ -59,6 +62,7 @@ impl Project {
             click_enabled: true,
             count_in_enabled: true,
             drums: DrumPattern::default(),
+            master: MasterBusConfig::default(),
             loop_enabled: false,
             loop_start_bar: 1,
             loop_end_bar: 5,
@@ -87,6 +91,7 @@ impl Project {
         count_in_enabled: bool,
         sync_offset_ms: u32,
         drums: DrumPattern,
+        master: MasterBusConfig,
         loop_enabled: bool,
         loop_start_bar: usize,
         loop_end_bar: usize,
@@ -138,6 +143,7 @@ impl Project {
             click_enabled,
             count_in_enabled,
             drums,
+            master,
             loop_enabled,
             loop_start_bar: ls,
             loop_end_bar: le,

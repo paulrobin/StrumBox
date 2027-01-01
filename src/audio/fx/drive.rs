@@ -4,7 +4,7 @@ use super::DriveMode;
 
 /// Direct Form II Transposed biquad filter (zero allocations, denormal-safe).
 #[derive(Clone, Copy)]
-pub(super) struct Biquad {
+pub(crate) struct Biquad {
     b0: f32,
     b1: f32,
     b2: f32,
@@ -15,7 +15,7 @@ pub(super) struct Biquad {
 }
 
 impl Biquad {
-    pub(super) fn identity() -> Self {
+    pub(crate) fn identity() -> Self {
         Self {
             b0: 1.0,
             b1: 0.0,
@@ -27,13 +27,13 @@ impl Biquad {
         }
     }
 
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.z1 = 0.0;
         self.z2 = 0.0;
     }
 
     #[inline]
-    pub(super) fn process(&mut self, x: f32) -> f32 {
+    pub(crate) fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.z1;
         let z1_next = self.b1 * x - self.a1 * y + self.z2;
         let z2_next = self.b2 * x - self.a2 * y;
@@ -51,7 +51,7 @@ impl Biquad {
         self.a2 = a2 * inv;
     }
 
-    pub(super) fn set_high_pass(&mut self, sr: f32, freq: f32, q: f32) {
+    pub(crate) fn set_high_pass(&mut self, sr: f32, freq: f32, q: f32) {
         let f = freq.clamp(20.0, sr * 0.45);
         let w0 = TAU * f / sr;
         let (sin_w, cos_w) = w0.sin_cos();
@@ -79,7 +79,7 @@ impl Biquad {
         self.set_normalized(b0, b1, b2, a0, a1, a2);
     }
 
-    pub(super) fn set_peaking_eq(&mut self, sr: f32, freq: f32, q: f32, gain_db: f32) {
+    pub(crate) fn set_peaking_eq(&mut self, sr: f32, freq: f32, q: f32, gain_db: f32) {
         let f = freq.clamp(20.0, sr * 0.45);
         let a = 10.0_f32.powf(gain_db / 40.0);
         let w0 = TAU * f / sr;
@@ -94,7 +94,7 @@ impl Biquad {
         self.set_normalized(b0, b1, b2, a0, a1, a2);
     }
 
-    pub(super) fn set_low_shelf(&mut self, sr: f32, freq: f32, gain_db: f32) {
+    pub(crate) fn set_low_shelf(&mut self, sr: f32, freq: f32, gain_db: f32) {
         let f = freq.clamp(20.0, sr * 0.45);
         let a = 10.0_f32.powf(gain_db / 40.0);
         let w0 = TAU * f / sr;
@@ -111,7 +111,7 @@ impl Biquad {
         self.set_normalized(b0, b1, b2, a0, a1, a2);
     }
 
-    pub(super) fn set_high_shelf(&mut self, sr: f32, freq: f32, gain_db: f32) {
+    pub(crate) fn set_high_shelf(&mut self, sr: f32, freq: f32, gain_db: f32) {
         let f = freq.clamp(20.0, sr * 0.45);
         let a = 10.0_f32.powf(gain_db / 40.0);
         let w0 = TAU * f / sr;
@@ -158,7 +158,7 @@ impl NoiseGate {
         }
     }
 
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.env = 0.0;
         self.gain = 0.0;
         self.is_open = false;
@@ -241,7 +241,7 @@ impl DriveStage {
         }
     }
 
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.tight_hp.reset();
         self.tight_mid.reset();
         self.aa_lpf.reset();
@@ -358,7 +358,7 @@ impl CabSimStage {
         }
     }
 
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.hp.reset();
         self.thump.reset();
         self.box_dip.reset();
@@ -368,7 +368,7 @@ impl CabSimStage {
     }
 
     #[inline]
-    pub(super) fn process(&mut self, x: f32) -> f32 {
+    pub(crate) fn process(&mut self, x: f32) -> f32 {
         let s = self.hp.process(x);
         let s = self.thump.process(s);
         let s = self.box_dip.process(s);
@@ -408,7 +408,7 @@ impl EqStage {
         }
     }
 
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.bass_l.reset();
         self.mid_l.reset();
         self.treble_l.reset();

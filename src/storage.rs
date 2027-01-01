@@ -10,6 +10,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::audio::drums::{render_pattern_to_stereo, DrumPattern};
 use crate::audio::fx::{TrackFxConfig, TrackFxProcessor};
+use crate::audio::master::{MasterBusConfig, MasterBusProcessor};
 use crate::audio::metronome::Metronome;
 use crate::audio::mixer::{soft_clip, MixTrack, MultiTrackMixer};
 use crate::audio::resampler::INTERNAL_SAMPLE_RATE;
@@ -36,6 +37,8 @@ struct ProjectManifest {
     sync_offset_ms: u32,
     #[serde(default)]
     drums: DrumPattern,
+    #[serde(default)]
+    master: MasterBusConfig,
     #[serde(default)]
     loop_enabled: bool,
     #[serde(default = "default_loop_start")]
@@ -99,6 +102,7 @@ pub struct SaveSnapshot {
     pub count_in_enabled: bool,
     pub sync_offset_ms: u32,
     pub drums: DrumPattern,
+    pub master: MasterBusConfig,
     pub loop_enabled: bool,
     pub loop_start_bar: usize,
     pub loop_end_bar: usize,
@@ -116,6 +120,7 @@ impl SaveSnapshot {
             count_in_enabled: project.count_in_enabled,
             sync_offset_ms: project.sync_offset_ms,
             drums: project.drums.clone(),
+            master: project.master,
             loop_enabled: project.loop_enabled,
             loop_start_bar: project.loop_start_bar,
             loop_end_bar: project.loop_end_bar,
@@ -239,6 +244,7 @@ pub fn save_snapshot_sb(snapshot: &SaveSnapshot, path: &Path) -> Result<PathBuf,
         count_in_enabled: snapshot.count_in_enabled,
         sync_offset_ms: snapshot.sync_offset_ms,
         drums: snapshot.drums.clone(),
+        master: snapshot.master,
         loop_enabled: snapshot.loop_enabled,
         loop_start_bar: snapshot.loop_start_bar,
         loop_end_bar: snapshot.loop_end_bar,
@@ -360,6 +366,7 @@ pub fn load_project_sb(path: &Path) -> Result<Project, String> {
         manifest.count_in_enabled,
         manifest.sync_offset_ms,
         manifest.drums,
+        manifest.master,
         manifest.loop_enabled,
         manifest.loop_start_bar,
         manifest.loop_end_bar,
@@ -376,6 +383,7 @@ pub fn export_mix_wav(
     mut tracks: Vec<MixTrack>,
     bpm: u16,
     live_drums: Option<(DrumPattern, u16)>,
+    master: MasterBusConfig,
     path: &Path,
 ) -> Result<ExportSummary, String> {
     let any_solo = tracks.iter().any(|t| t.solo);
@@ -436,6 +444,7 @@ pub fn export_mix_wav(
 
     let mut mix_l = Vec::with_capacity(render_frames);
     let mut mix_r = Vec::with_capacity(render_frames);
+    let mut master_proc = MasterBusProcessor::new(INTERNAL_SAMPLE_RATE, master);
     let mut max_peak = 0.0f32;
 
     for frame in 0..render_frames {
@@ -446,6 +455,7 @@ pub fn export_mix_wav(
                 r += dr[frame];
             }
         }
+        (l, r) = master_proc.process_stereo(l, r);
         max_peak = max_peak.max(l.abs()).max(r.abs());
         mix_l.push(l);
         mix_r.push(r);
@@ -617,6 +627,9 @@ mod tests {
         p.drums.kit = crate::audio::drums::DrumKit::Electronic808;
         p.drums.set_bars(2);
         p.drums.volume = 0.66;
+        p.master.polish = crate::audio::master::MasterPolishMode::Metal;
+        p.master.volume = 0.94;
+        p.master.mono = true;
         p.add_section_marker(1, "Intro", 1);
         p.add_section_marker(5, "Chorus", 0);
 
@@ -664,6 +677,12 @@ mod tests {
         assert_eq!(loaded.drums.kit, crate::audio::drums::DrumKit::Electronic808);
         assert_eq!(loaded.drums.bars, 2);
         assert!((loaded.drums.volume - 0.66).abs() < 1e-5);
+        assert_eq!(
+            loaded.master.polish,
+            crate::audio::master::MasterPolishMode::Metal
+        );
+        assert!((loaded.master.volume - 0.94).abs() < 1e-5);
+        assert!(loaded.master.mono);
         assert_eq!(loaded.sections.len(), 2);
         assert_eq!(loaded.sections[0].label, "Intro");
         assert_eq!(loaded.sections[1].label, "Chorus");
@@ -715,7 +734,7 @@ mod tests {
             .push(Clip::from_stereo_audio(c1, 0, vec![-0.5; 4_800], None));
 
         let wav_path = temp_path("export_test.wav");
-        let summary = export_mix_wav(p.build_mix_snapshot(), p.bpm, None, &wav_path)
+        let summary = export_mix_wav(p.build_mix_snapshot(), p.bpm, None, p.master, &wav_path)
             .expect("export WAV should succeed");
 
         assert_eq!(summary.audible_tracks, 1);

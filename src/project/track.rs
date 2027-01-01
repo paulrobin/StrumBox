@@ -178,6 +178,7 @@ impl Track {
             cur_gain_r: 0.0,
             fx_config: self.fx,
             fx: None,
+            last_block_peak: 0.0,
         }
     }
 }

@@ -7,11 +7,15 @@ use rtrb::{Consumer, Producer};
 use crate::audio::calibrate::{calibration_ping_sample, CALIB_TOTAL_FRAMES};
 use crate::audio::drums::{DrumKitSamples, DrumPattern, DrumSynthEngine};
 use crate::audio::fx::{TrackFxConfig, TrackFxProcessor};
+use crate::audio::master::{MasterBusConfig, MasterBusProcessor};
 use crate::audio::metronome::Metronome;
 use crate::audio::mixer::{soft_clip, MultiTrackMixer};
 use crate::audio::resampler::INTERNAL_SAMPLE_RATE;
 
-use super::{InputShared, OutputCommand, OutputShared, ReclaimGarbage, TransportMode, DRUM_STEP_NONE};
+use super::{
+    InputShared, OutputCommand, OutputShared, ReclaimGarbage, TransportMode, DRUM_STEP_NONE,
+    MAX_METER_TRACKS,
+};
 
 /// Short plucked reference tone synthesizer for clicking strings in the Guitar Tuner.
 struct RefToneState {
@@ -88,6 +92,13 @@ struct OutputPlaybackState {
     live_frac: f64,
     live_prev: f32,
     live_curr: f32,
+    /// Master Bus Glue/Polish compressor + EQ + smoothed master volume + mono check.
+    master: MasterBusProcessor,
+    /// Per-block VU peak accumulators (published lock-free once per WASAPI buffer).
+    block_drum_peak: f32,
+    block_master_l: f32,
+    block_master_r: f32,
+    meter_scratch: [(usize, f32); MAX_METER_TRACKS],
 }
 
 impl OutputPlaybackState {
@@ -102,6 +113,7 @@ impl OutputPlaybackState {
         live_rx: Option<Consumer<f32>>,
         live_monitor_enabled: bool,
         live_fx_config: TrackFxConfig,
+        master_config: MasterBusConfig,
     ) -> Self {
         let sr = output_rate.max(8_000) as f32;
         let master_mute_coeff = (1.0 - (-1.0 / (0.005 * sr)).exp()).clamp(0.001, 1.0);
@@ -131,6 +143,11 @@ impl OutputPlaybackState {
             live_frac: 0.0,
             live_prev: 0.0,
             live_curr: 0.0,
+            master: MasterBusProcessor::new(output_rate, master_config),
+            block_drum_peak: 0.0,
+            block_master_l: 0.0,
+            block_master_r: 0.0,
+            meter_scratch: [(0, 0.0); MAX_METER_TRACKS],
         }
     }
 
@@ -173,6 +190,9 @@ impl OutputPlaybackState {
                     }
                     self.live_monitor_enabled = enabled;
                     self.live_fx.set_config(fx);
+                }
+                OutputCommand::SetMaster(cfg) => {
+                    self.master.set_config(cfg);
                 }
                 OutputCommand::AttachLiveInput(rx) => {
                     if let Some(old_rx) = self.live_rx.replace(rx) {
@@ -221,6 +241,7 @@ impl OutputPlaybackState {
                     self.pos = frame as f64;
                     self.drums.reset_step_tracker();
                     self.mixer.reset_all_fx();
+                    self.master.reset();
                     shared.playhead_frames.store(frame as u64, Ordering::Relaxed);
                 }
                 OutputCommand::Play => {
@@ -275,6 +296,7 @@ impl OutputPlaybackState {
                     self.loop_drums_only = false;
                     self.drums.reset_step_tracker();
                     self.mixer.reset_all_fx();
+                    self.master.reset();
                     shared
                         .playhead_frames
                         .store(start_frame as u64, Ordering::Relaxed);
@@ -305,6 +327,7 @@ impl OutputPlaybackState {
                     self.loop_drums_only = false;
                     self.drums.silence_all();
                     self.mixer.reset_all_fx();
+                    self.master.reset();
                     shared.countin_beat.store(0, Ordering::Relaxed);
                     shared.drum_step.store(DRUM_STEP_NONE, Ordering::Relaxed);
                     shared
@@ -321,6 +344,7 @@ impl OutputPlaybackState {
                     self.loop_drums_only = false;
                     self.drums.silence_all();
                     self.mixer.reset_all_fx();
+                    self.master.reset();
                     shared.countin_beat.store(0, Ordering::Relaxed);
                     shared.drum_step.store(DRUM_STEP_NONE, Ordering::Relaxed);
                     shared
@@ -391,7 +415,9 @@ impl OutputPlaybackState {
             TransportMode::Stopped => {
                 // Keep rendering sounding tap-pad drum hits, live FX guitar, and tuner tones when stopped!
                 let (dl, dr) = self.drums.next_stereo_sample();
-                (soft_clip(dl + ml + ref_s), soft_clip(dr + mr + ref_s))
+                self.block_drum_peak = self.block_drum_peak.max(dl.abs().max(dr.abs()));
+                let (bl, br) = self.master.process_stereo(dl + ml, dr + mr);
+                (soft_clip(bl + ref_s), soft_clip(br + ref_s))
             }
             TransportMode::CountIn => {
                 let countin_total = Metronome::frames_per_beat(self.bpm) * 4.0;
@@ -416,6 +442,8 @@ impl OutputPlaybackState {
                         shared.drum_step.store(step as u8, Ordering::Relaxed);
                     }
                     let (dl, dr) = self.drums.next_stereo_sample();
+                    self.block_drum_peak = self.block_drum_peak.max(dl.abs().max(dr.abs()));
+                    let (bl, br) = self.master.process_stereo(l + dl + ml, r + dr + mr);
                     let click = if self.click_enabled {
                         self.metronome.sample_at_frame(self.pos, self.bpm)
                     } else {
@@ -423,8 +451,8 @@ impl OutputPlaybackState {
                     };
                     self.pos += self.step;
                     return (
-                        soft_clip(l + dl + ml + click + ref_s),
-                        soft_clip(r + dr + mr + click + ref_s),
+                        soft_clip(bl + click + ref_s),
+                        soft_clip(br + click + ref_s),
                     );
                 }
 
@@ -432,10 +460,12 @@ impl OutputPlaybackState {
                 shared.countin_beat.store(beat, Ordering::Relaxed);
                 let click = self.metronome.sample_at_frame(self.countin_pos, self.bpm);
                 let (dl, dr) = self.drums.next_stereo_sample();
+                self.block_drum_peak = self.block_drum_peak.max(dl.abs().max(dr.abs()));
+                let (bl, br) = self.master.process_stereo(dl + ml, dr + mr);
                 self.countin_pos += self.step;
                 (
-                    soft_clip(click + dl + ml + ref_s),
-                    soft_clip(click + dr + mr + ref_s),
+                    soft_clip(bl + click + ref_s),
+                    soft_clip(br + click + ref_s),
                 )
             }
             TransportMode::Playing => {
@@ -455,7 +485,8 @@ impl OutputPlaybackState {
                             .mode
                             .store(TransportMode::Stopped as u8, Ordering::Relaxed);
                         shared.playhead_frames.store(end as u64, Ordering::Relaxed);
-                        return (soft_clip(ml + ref_s), soft_clip(mr + ref_s));
+                        let (bl, br) = self.master.process_stereo(ml, mr);
+                        return (soft_clip(bl + ref_s), soft_clip(br + ref_s));
                     }
                 }
                 let (l, r) = if self.loop_drums_only {
@@ -470,6 +501,8 @@ impl OutputPlaybackState {
                     shared.drum_step.store(DRUM_STEP_NONE, Ordering::Relaxed);
                 }
                 let (dl, dr) = self.drums.next_stereo_sample();
+                self.block_drum_peak = self.block_drum_peak.max(dl.abs().max(dr.abs()));
+                let (bl, br) = self.master.process_stereo(l + dl + ml, r + dr + mr);
                 let click = if self.click_enabled {
                     self.metronome.sample_at_frame(self.pos, self.bpm)
                 } else {
@@ -477,8 +510,8 @@ impl OutputPlaybackState {
                 };
                 self.pos += self.step;
                 (
-                    soft_clip(l + dl + ml + click + ref_s),
-                    soft_clip(r + dr + mr + click + ref_s),
+                    soft_clip(bl + click + ref_s),
+                    soft_clip(br + click + ref_s),
                 )
             }
             TransportMode::Overdubbing => {
@@ -490,6 +523,8 @@ impl OutputPlaybackState {
                     shared.drum_step.store(DRUM_STEP_NONE, Ordering::Relaxed);
                 }
                 let (dl, dr) = self.drums.next_stereo_sample();
+                self.block_drum_peak = self.block_drum_peak.max(dl.abs().max(dr.abs()));
+                let (bl, br) = self.master.process_stereo(l + dl + ml, r + dr + mr);
                 let click = if self.click_enabled {
                     self.metronome.sample_at_frame(self.pos, self.bpm)
                 } else {
@@ -497,8 +532,8 @@ impl OutputPlaybackState {
                 };
                 self.pos += self.step;
                 (
-                    soft_clip(l + dl + ml + click + ref_s),
-                    soft_clip(r + dr + mr + click + ref_s),
+                    soft_clip(bl + click + ref_s),
+                    soft_clip(br + click + ref_s),
                 )
             }
             TransportMode::Calibrating => {
@@ -520,6 +555,25 @@ impl OutputPlaybackState {
     }
 
     #[inline]
+    fn begin_block_meters(&mut self) {
+        self.mixer.reset_block_peaks();
+        self.block_drum_peak = 0.0;
+        self.block_master_l = 0.0;
+        self.block_master_r = 0.0;
+    }
+
+    #[inline]
+    fn publish_block_meters(&mut self, shared: &OutputShared) {
+        let count = self.mixer.collect_block_peaks(&mut self.meter_scratch);
+        shared.publish_block_meters(
+            &self.meter_scratch[..count],
+            self.block_drum_peak,
+            self.block_master_l,
+            self.block_master_r,
+        );
+    }
+
+    #[inline]
     fn next_output_frame(&mut self, shared: &OutputShared, out_muted: bool) -> (f32, f32) {
         let (l, r) = self.next_stereo_sample(shared);
         let target = if out_muted { 0.0 } else { 1.0 };
@@ -527,7 +581,11 @@ impl OutputPlaybackState {
         if self.master_mute_gain < 1e-6 && target == 0.0 {
             self.master_mute_gain = 0.0;
         }
-        (l * self.master_mute_gain, r * self.master_mute_gain)
+        let ol = l * self.master_mute_gain;
+        let or = r * self.master_mute_gain;
+        self.block_master_l = self.block_master_l.max(ol.abs());
+        self.block_master_r = self.block_master_r.max(or.abs());
+        (ol, or)
     }
 
     #[inline]
@@ -555,6 +613,7 @@ pub fn start_output_stream(
     live_rx: Option<Consumer<f32>>,
     live_monitor_enabled: bool,
     live_fx_config: TrackFxConfig,
+    master_config: MasterBusConfig,
 ) -> Result<(cpal::Stream, u32, u16), String> {
     let supported = device
         .default_output_config()
@@ -576,6 +635,7 @@ pub fn start_output_stream(
         live_rx,
         live_monitor_enabled,
         live_fx_config,
+        master_config,
     );
 
     let err_fn = |err| {
@@ -588,6 +648,7 @@ pub fn start_output_stream(
             move |data: &mut [f32], _| {
                 pb.drain_commands(&mut cmd_rx, &mut reclaim_tx, &shared);
                 pb.prepare_live_block();
+                pb.begin_block_meters();
                 let out_muted = shared.output_muted.load(Ordering::Relaxed);
                 for frame in data.chunks_exact_mut(ch_usize) {
                     let (l, r) = pb.next_output_frame(&shared, out_muted);
@@ -603,6 +664,7 @@ pub fn start_output_stream(
                         }
                     }
                 }
+                pb.publish_block_meters(&shared);
                 pb.publish_playhead(&shared);
             },
             err_fn,
@@ -613,6 +675,7 @@ pub fn start_output_stream(
             move |data: &mut [i16], _| {
                 pb.drain_commands(&mut cmd_rx, &mut reclaim_tx, &shared);
                 pb.prepare_live_block();
+                pb.begin_block_meters();
                 let out_muted = shared.output_muted.load(Ordering::Relaxed);
                 for frame in data.chunks_exact_mut(ch_usize) {
                     let (l, r) = pb.next_output_frame(&shared, out_muted);
@@ -630,6 +693,7 @@ pub fn start_output_stream(
                         }
                     }
                 }
+                pb.publish_block_meters(&shared);
                 pb.publish_playhead(&shared);
             },
             err_fn,
@@ -640,6 +704,7 @@ pub fn start_output_stream(
             move |data: &mut [u16], _| {
                 pb.drain_commands(&mut cmd_rx, &mut reclaim_tx, &shared);
                 pb.prepare_live_block();
+                pb.begin_block_meters();
                 let out_muted = shared.output_muted.load(Ordering::Relaxed);
                 for frame in data.chunks_exact_mut(ch_usize) {
                     let (l, r) = pb.next_output_frame(&shared, out_muted);
@@ -657,6 +722,7 @@ pub fn start_output_stream(
                         }
                     }
                 }
+                pb.publish_block_meters(&shared);
                 pb.publish_playhead(&shared);
             },
             err_fn,
@@ -667,6 +733,7 @@ pub fn start_output_stream(
             move |data: &mut [i32], _| {
                 pb.drain_commands(&mut cmd_rx, &mut reclaim_tx, &shared);
                 pb.prepare_live_block();
+                pb.begin_block_meters();
                 let out_muted = shared.output_muted.load(Ordering::Relaxed);
                 for frame in data.chunks_exact_mut(ch_usize) {
                     let (l, r) = pb.next_output_frame(&shared, out_muted);
@@ -684,6 +751,7 @@ pub fn start_output_stream(
                         }
                     }
                 }
+                pb.publish_block_meters(&shared);
                 pb.publish_playhead(&shared);
             },
             err_fn,
@@ -726,6 +794,7 @@ mod tests {
             None,
             false,
             TrackFxConfig::default(),
+            MasterBusConfig::default(),
         );
 
         // Load a silent track so Playing stays active across beat 1
@@ -749,6 +818,7 @@ mod tests {
             cur_gain_r: 0.0,
             fx_config: TrackFxConfig::default(),
             fx: None,
+            last_block_peak: 0.0,
         }]);
 
         // 1. Playing mode with click_enabled=false (default on Play start): silent

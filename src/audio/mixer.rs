@@ -151,6 +151,8 @@ pub struct MixTrack {
     pub fx_config: TrackFxConfig,
     /// Pre-allocated per-track FX processor (allocated on UI/export thread, never in WASAPI callback).
     pub fx: Option<Box<TrackFxProcessor>>,
+    /// Peak output level captured during the current audio callback block (for Mixing Desk VU meters).
+    pub last_block_peak: f32,
 }
 
 impl MixTrack {
@@ -351,6 +353,24 @@ impl MultiTrackMixer {
         self.song_end_frames
     }
 
+    /// Reset per-track block peak accumulators before rendering a WASAPI output buffer.
+    #[inline]
+    pub fn reset_block_peaks(&mut self) {
+        for t in &mut self.tracks {
+            t.last_block_peak = 0.0;
+        }
+    }
+
+    /// Copy per-track `(track_id, peak)` pairs into a fixed stack buffer (zero allocations).
+    #[inline]
+    pub fn collect_block_peaks(&self, out: &mut [(usize, f32); 32]) -> usize {
+        let n = self.tracks.len().min(out.len());
+        for i in 0..n {
+            out[i] = (self.tracks[i].id, self.tracks[i].last_block_peak);
+        }
+        n
+    }
+
     fn recompute_meta(&mut self) {
         self.any_solo = self
             .tracks
@@ -392,8 +412,14 @@ impl MultiTrackMixer {
                     (l, r) = fx.process_stereo(l, r, bpm);
                 }
             }
-            sum_l += l * t.cur_gain_l;
-            sum_r += r * t.cur_gain_r;
+            let out_l = l * t.cur_gain_l;
+            let out_r = r * t.cur_gain_r;
+            let peak = out_l.abs().max(out_r.abs());
+            if peak > t.last_block_peak {
+                t.last_block_peak = peak;
+            }
+            sum_l += out_l;
+            sum_r += out_r;
         }
         (sum_l, sum_r)
     }
@@ -463,6 +489,7 @@ mod tests {
             cur_gain_r: 0.0,
             fx_config: TrackFxConfig::default(),
             fx: None,
+            last_block_peak: 0.0,
         }
     }
 
@@ -502,6 +529,7 @@ mod tests {
             cur_gain_r: 0.0,
             fx_config: TrackFxConfig::default(),
             fx: None,
+            last_block_peak: 0.0,
         };
         mixer.set_tracks(vec![
             mk_mono(1, 0, vec![0.4, 0.4, 0.4, 0.4], 1.0, false, false),

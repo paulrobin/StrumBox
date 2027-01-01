@@ -27,11 +27,12 @@ cargo test --offline && cargo build --release --offline
 - `src/audio/resampler.rs` — 20 Hz `DcBlocker`, Catmull-Rom `StreamingResampler`, 32-tap Blackman `resample_windowed_sinc`.
 - `src/audio/drums/` — Pure-Rust 6-piece drum machine: `pattern.rs` (8 presets/`randomize_smart`), `voices.rs` (3 DSP kits), `mod.rs` (`DrumSynthEngine`/bounce).
 - `src/audio/fx/` — Per-track & Live guitar pedalboard DSP: `drive.rs` (Gate, 4× oversampled Amp/Drive, 4×12 Cab Sim, 3-band EQ), `time.rs` (Chorus, BPM Delay, Stereo Freeverb), `mod.rs` (`TrackFxConfig`, 8 presets, `TrackFxProcessor`).
+- `src/audio/master.rs` — Master Bus Polish/Glue DSP (`MasterPolishMode`: Off/Rock/Metal stereo VCA bus compressor + mastering EQ, smoothed Master Volume, Mono check).
 - `src/audio/metronome.rs` — Sample-accurate woodblock click & 4-beat count-in.
 - `src/audio/tuner.rs` — YIN pitch detector for standard guitar tuning (`E2–E4`).
 - `src/audio/calibrate.rs` — 3-second Auto-Sync round-trip latency ping generator & median-consensus detector.
 - `src/audio/import.rs` — Background `.mp3`/`.wav` decoder (`symphonia`) resampled to 48 kHz.
-- `src/ui/` — Modular `egui` UI: `mod.rs` (app shell & shortcuts), `title_bar.rs`, `top_bar.rs`, `transport.rs`, `workspace.rs`, `bottom_bar.rs`, `track_card.rs`, `track_actions.rs`, `ruler.rs`, `waveform.rs`, `clip_paint.rs`, `context_menus.rs`, `drag.rs`, `workers.rs`, `modals.rs`, `pedalboard.rs`, `theme.rs`, `meter.rs`, `drums.rs`, `tuner.rs`.
+- `src/ui/` — Modular `egui` UI: `mod.rs` (app shell & shortcuts), `title_bar.rs`, `top_bar.rs`, `transport.rs`, `workspace.rs`, `bottom_bar.rs`, `track_card.rs`, `track_actions.rs`, `ruler.rs`, `waveform.rs`, `clip_paint.rs`, `context_menus.rs`, `drag.rs`, `workers.rs`, `modals.rs`, `pedalboard.rs`, `mixer_desk.rs`, `theme.rs`, `meter.rs`, `drums.rs`, `tuner.rs`.
 
 ## Hard Invariants (Do Not Break)
 - **Zero audio-thread allocations, locks, or drops**: Never use `Mutex`, allocate, or drop `Vec`/`Arc` audio buffers inside WASAPI callbacks. Swap replaced buffers out and send them to the UI thread via `ReclaimGarbage`.
